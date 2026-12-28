@@ -32,6 +32,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.Process
 import android.provider.Settings
+import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
@@ -160,11 +161,12 @@ class VisionPocService : Service() {
             NotificationChannel(chId, "M2 Vision POC", NotificationManager.IMPORTANCE_LOW)
         )
 
+        val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         val stopIntent = PendingIntent.getService(
             this,
             0,
             Intent(this, VisionPocService::class.java).setAction("STOP"),
-            PendingIntent.FLAG_IMMUTABLE
+            piFlags
         )
         val stopAction = Notification.Action.Builder(
             Icon.createWithResource(this, android.R.drawable.ic_media_pause),
@@ -173,13 +175,18 @@ class VisionPocService : Service() {
         ).build()
 
         val notif = Notification.Builder(this, chId)
-            .setContentTitle("M2 Edge 50 Pro — POC Fase 1")
-            .setContentText("Visão ativa (AUTO inicia OFF; Volume - desliga LIVE)")
+            .setContentTitle("Autofarm — Visão Ativa")
+            .setContentText("Capturando a ~3 FPS (AUTO inicia OFF; Volume - desliga LIVE)")
             .setSmallIcon(android.R.drawable.ic_menu_view)
             .addAction(stopAction)
             .build()
 
-        startForeground(1, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        // Android 10+ (API 29) suporta foregroundServiceType; Android 9 (API 28) exige startForeground de 2 argumentos
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(1, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        } else {
+            startForeground(1, notif)
+        }
     }
 
     private fun makePillButton(
@@ -418,6 +425,7 @@ class VisionPocService : Service() {
             gravity = Gravity.TOP or Gravity.START
             x = 28
             y = 20
+            applyCutoutMode(this)
         }
 
         hudContainer = container
@@ -465,6 +473,7 @@ class VisionPocService : Service() {
             gravity = Gravity.TOP or Gravity.START
             x = 28
             y = 20
+            applyCutoutMode(this)
         }
 
         bubbleView = bubble
@@ -545,6 +554,7 @@ class VisionPocService : Service() {
             gravity = Gravity.TOP or Gravity.START
             x = 0
             y = 0
+            applyCutoutMode(this)
         }
         windowManager?.addView(crosshairView, crosshairParams)
     }
@@ -663,9 +673,34 @@ class VisionPocService : Service() {
         }
     }
 
+    /**
+     * Alinha origem (0,0) dos overlays com a tela física completa inclusive na área do notch
+     * (essencial no Pocophone F1 Android 9/10 em modo paisagem).
+     */
+    private fun applyCutoutMode(lp: WindowManager.LayoutParams) {
+        lp.layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        } else {
+            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+    }
+
+    /**
+     * Obtém resolução física real da tela:
+     *  - Android 11+ (API 30+): WindowManager.maximumWindowMetrics.bounds
+     *  - Android 9/10 (API 28/29 - Pocophone F1): defaultDisplay.getRealMetrics(DisplayMetrics)
+     */
     private fun readPhysicalScreenSize(): Pair<Int, Int> {
-        val bounds = windowManager!!.maximumWindowMetrics.bounds
-        return bounds.width() to bounds.height()
+        val wm = windowManager ?: (getSystemService(WINDOW_SERVICE) as WindowManager)
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = wm.maximumWindowMetrics.bounds
+            bounds.width() to bounds.height()
+        } else {
+            val dm = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.getRealMetrics(dm)
+            dm.widthPixels to dm.heightPixels
+        }
     }
 
     private fun computeCaptureSize(realW: Int, realH: Int): Pair<Int, Int> {
