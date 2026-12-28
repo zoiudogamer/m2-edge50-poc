@@ -35,6 +35,7 @@ class VisionPocService : Service() {
     companion object {
         private const val TAG = "M2POC"
         private const val LOOP_INTERVAL_MS = 330L // ~3.0 FPS (idêntico ao LOOP_DELAY=0.35s do PC)
+        private const val TARGET_CAPTURE_MAX_DIM = 640 // Escala direto no VirtualDisplay p/ evitar downscale em CPU
     }
 
     private var projection: MediaProjection? = null
@@ -158,14 +159,23 @@ class VisionPocService : Service() {
         return bounds.width() to bounds.height()
     }
 
+    private fun computeCaptureSize(realW: Int, realH: Int): Pair<Int, Int> {
+        val maxSide = maxOf(realW, realH).coerceAtLeast(1)
+        val scale = (TARGET_CAPTURE_MAX_DIM.toFloat() / maxSide).coerceAtMost(1.0f)
+        // Dimensões pares p/ alinhamento ideal do SurfaceFlinger/Adreno (ex.: 2712x1220 -> 640x288)
+        val capW = (((realW * scale).toInt() + 1) and -2).coerceAtLeast(160)
+        val capH = (((realH * scale).toInt() + 1) and -2).coerceAtLeast(160)
+        return capW to capH
+    }
+
     private fun startCapturePipeline(resultCode: Int, resultData: Intent) {
         val (realW, realH) = readPhysicalScreenSize()
         curRealW = realW
         curRealH = realH
-        // Escala exatamente 1/2 mantendo paridade exata de orientação com a tela física
-        curCapW = (realW / 2).coerceAtLeast(320)
-        curCapH = (realH / 2).coerceAtLeast(320)
-        val capDpi = (resources.displayMetrics.densityDpi / 2).coerceAtLeast(120)
+        val (capW, capH) = computeCaptureSize(realW, realH)
+        curCapW = capW
+        curCapH = capH
+        val capDpi = (resources.displayMetrics.densityDpi * curCapW / realW.coerceAtLeast(1)).coerceAtLeast(120)
 
         workerThread = HandlerThread("M2Edge50Worker", Process.THREAD_PRIORITY_DEFAULT).apply { start() }
         workerHandler = Handler(workerThread!!.looper)
@@ -208,9 +218,8 @@ class VisionPocService : Service() {
         val (newRealW, newRealH) = readPhysicalScreenSize()
         if (newRealW == curRealW && newRealH == curRealH) return
 
-        val newCapW = (newRealW / 2).coerceAtLeast(320)
-        val newCapH = (newRealH / 2).coerceAtLeast(320)
-        val newDpi = (resources.displayMetrics.densityDpi / 2).coerceAtLeast(120)
+        val (newCapW, newCapH) = computeCaptureSize(newRealW, newRealH)
+        val newDpi = (resources.displayMetrics.densityDpi * newCapW / newRealW.coerceAtLeast(1)).coerceAtLeast(120)
 
         Log.i(TAG, "Rotação detectada: ${curRealW}x${curRealH} -> ${newRealW}x${newRealH}. Redimensionando VirtualDisplay.")
         val oldReader = imageReader
@@ -264,7 +273,8 @@ class VisionPocService : Service() {
                         val targetTxt = if (nearest != null) {
                             " | Alvo1:(${nearest.screenCenterX.toInt()},${nearest.screenCenterY.toInt()}) c=${"%.2f".format(nearest.conf)}"
                         } else ""
-                        val txt = "[${res.backend}] ${res.inferenceMs}ms | ${curRealW}x${curRealH} | " +
+                        val txt = "[${res.backend} | ${res.gpuStatus}] " +
+                            "prep/run/post:${res.prepMs}/${res.runMs}/${res.postMs}ms (tot:${res.inferenceMs}ms) | " +
                             "Pedras:${res.stones.size}$targetTxt | maxRaw:${"%.2f".format(res.maxRawConf)}"
                         Color.GREEN to txt
                     }

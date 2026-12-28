@@ -3,7 +3,6 @@ package com.metin2.poc
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
@@ -18,6 +17,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.nio.channels.FileChannel
+import java.util.Arrays
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -31,7 +31,11 @@ data class StoneBox(
 
 data class PocResult(
     val inferenceMs: Long,
+    val prepMs: Long,
+    val runMs: Long,
+    val postMs: Long,
     val backend: String,
+    val gpuStatus: String,
     val outShapeStr: String,
     val stones: List<StoneBox>,
     val maxRawConf: Float,
@@ -44,14 +48,21 @@ class Yolo11TfliteDetector(context: Context, modelAsset: String = "best_640_fp16
     companion object {
         private const val TAG = "M2POC"
         private const val INV_255 = 1.0f / 255.0f
+        private const val GRAY_114_NORM = 114.0f / 255.0f
+
+        // Tabela LUT 0..255 -> 0.0f..1.0f para eliminar conversões/divisões float por pixel
+        private val FLOAT_LUT = FloatArray(256) { it / 255.0f }
     }
 
     private enum class InputLayout { NCHW, NHWC }
     private enum class OutputLayout { CHANNELS_FIRST, ANCHORS_FIRST, POST_NMS, UNSUPPORTED }
 
+    private data class Candidate(val rect: RectF, val box: StoneBox)
+
     private var interpreter: Interpreter
     private var gpuDelegate: GpuDelegate? = null
     val backendName: String
+    val gpuDiagnosticSummary: String
     val inShapeSummary: String
     val outShapeSummary: String
 
@@ -70,22 +81,35 @@ class Yolo11TfliteDetector(context: Context, modelAsset: String = "best_640_fp16
     private val outQuantZeroPoint: Int
     private val outTotalElements: Int
 
+    // Buffers pré-alocados (zero alocação por frame)
     private val letterboxBmp: Bitmap
     private val canvas: Canvas
-    private val bgPaint = Paint().apply { color = Color.rgb(114, 114, 114) }
+    private val resizePaint = Paint() // Sem filtro caro quando já vem escalado pelo VirtualDisplay
     private val srcRect = Rect()
     private val dstRect = Rect()
     private val pixels: IntArray
+
     private val inputBuffer: ByteBuffer
     private val inputFloatBuffer: FloatBuffer?
+    private val stagingInFloats: FloatArray?
+    private val stagingInBytes: ByteArray?
+
     private val outputBuffer: ByteBuffer
     private val outputFloatBuffer: FloatBuffer?
-    private val dequantizedOutArray: FloatArray?
+    private val stagingOutFloats: FloatArray
+
+    private val candidatesBuffer = ArrayList<Candidate>(64)
+
+    // Cache da geometria do letterbox p/ não repintar as barras cinzas a cada frame
+    private var cachedPadX = -1
+    private var cachedPadY = -1
+    private var cachedNewW = -1
+    private var cachedNewH = -1
 
     init {
         val modelBuffer = loadModelBuffer(context, modelAsset)
 
-        // 1) Inicializa CPU XNNPACK (4 threads — ideal para LiteRT w8a16 INT8/INT16) e testa GPU Adreno 720
+        // 1) Inicializa e mede CPU XNNPACK (4 threads)
         modelBuffer.rewind()
         val cpuOpts = Interpreter.Options().apply {
             setNumThreads(4)
@@ -97,55 +121,90 @@ class Yolo11TfliteDetector(context: Context, modelAsset: String = "best_640_fp16
         val dummyIn = ByteBuffer.allocateDirect(inBytes).order(ByteOrder.nativeOrder())
         val dummyOut = ByteBuffer.allocateDirect(outBytes).order(ByteOrder.nativeOrder())
 
-        // Warmup + medição rápida na CPU XNNPACK
-        cpuCandidate.run(dummyIn, dummyOut)
+        cpuCandidate.run(dummyIn, dummyOut) // Warmup inicial XNNPACK
         dummyIn.rewind(); dummyOut.rewind()
         val tCpu0 = SystemClock.elapsedRealtime()
         cpuCandidate.run(dummyIn, dummyOut)
         val cpuWarmMs = SystemClock.elapsedRealtime() - tCpu0
+        Log.i(TAG, "[INIT] Benchmark CPU-XNNPACK-4T warmup=${cpuWarmMs}ms")
 
         var selectedInterpreter: Interpreter = cpuCandidate
         var rawBackend = "CPU-XNNPACK-4T"
+        var gpuReason: String
 
+        // 2) Testa explicitamente o GpuDelegate (mesmo se CompatibilityList não listar a Adreno 720 nova)
+        var gpuStage = "CompatibilityList"
+        var tempGpuCandidate: Interpreter? = null
+        var tempDelegate: GpuDelegate? = null
         try {
             val compat = CompatibilityList()
-            if (compat.isDelegateSupportedOnThisDevice) {
-                modelBuffer.rewind()
-                val delegate = GpuDelegate(compat.bestOptionsForThisDevice)
-                val gpuOpts = Interpreter.Options().apply {
-                    setNumThreads(4)
-                    addDelegate(delegate)
-                }
-                val gpuCandidate = Interpreter(modelBuffer, gpuOpts)
-                dummyIn.rewind(); dummyOut.rewind()
-                gpuCandidate.run(dummyIn, dummyOut) // Warmup compila shaders
-                dummyIn.rewind(); dummyOut.rewind()
-                val tGpu0 = SystemClock.elapsedRealtime()
-                gpuCandidate.run(dummyIn, dummyOut)
-                val gpuWarmMs = SystemClock.elapsedRealtime() - tGpu0
+            val isListed = compat.isDelegateSupportedOnThisDevice
+            Log.i(TAG, "[INIT] CompatibilityList.isDelegateSupportedOnThisDevice = $isListed")
 
-                if (gpuWarmMs < cpuWarmMs) {
-                    runCatching { cpuCandidate.close() }
-                    gpuDelegate = delegate
-                    selectedInterpreter = gpuCandidate
-                    rawBackend = "Adreno720-GPU"
-                    Log.i(TAG, "GpuDelegate selecionado (${gpuWarmMs}ms vs CPU ${cpuWarmMs}ms).")
-                } else {
-                    // Em modelos LiteRT w8a16 (INT8/INT16), o particionamento parcial na GPU é mais lento que XNNPACK
-                    Log.i(TAG, "CPU XNNPACK selecionado (${cpuWarmMs}ms vs GPU ${gpuWarmMs}ms).")
-                    runCatching { gpuCandidate.close() }
-                    runCatching { delegate.close() }
-                }
+            gpuStage = "new GpuDelegate"
+            tempDelegate = if (isListed) {
+                GpuDelegate(compat.bestOptionsForThisDevice)
+            } else {
+                Log.i(TAG, "[INIT] GPU não consta na tabela estática do TFLite; testando GpuDelegate() padrão mesmo assim.")
+                GpuDelegate()
+            }
+
+            gpuStage = "Interpreter(gpuOpts)"
+            modelBuffer.rewind()
+            val gpuOpts = Interpreter.Options().apply {
+                setNumThreads(4)
+                addDelegate(tempDelegate)
+            }
+            tempGpuCandidate = Interpreter(modelBuffer, gpuOpts)
+
+            gpuStage = "gpuCandidate.run(warmup)"
+            dummyIn.rewind(); dummyOut.rewind()
+            tempGpuCandidate.run(dummyIn, dummyOut)
+
+            gpuStage = "gpuCandidate.run(timed)"
+            dummyIn.rewind(); dummyOut.rewind()
+            val tGpu0 = SystemClock.elapsedRealtime()
+            tempGpuCandidate.run(dummyIn, dummyOut)
+            val gpuWarmMs = SystemClock.elapsedRealtime() - tGpu0
+
+            if (gpuWarmMs < cpuWarmMs) {
+                Log.i(
+                    TAG,
+                    "[INIT] GPU SELECIONADA: Adreno720-GPU (${gpuWarmMs}ms < CPU ${cpuWarmMs}ms | compatListed=$isListed)"
+                )
+                runCatching { cpuCandidate.close() }
+                gpuDelegate = tempDelegate
+                selectedInterpreter = tempGpuCandidate
+                rawBackend = "Adreno720-GPU"
+                gpuReason = "GPU-ativa(${gpuWarmMs}ms<CPU:${cpuWarmMs}ms)"
+            } else {
+                Log.w(
+                    TAG,
+                    "[INIT] GPU DESCARTADA POR LATENCIA: gpuWarmMs=${gpuWarmMs}ms >= cpuWarmMs=${cpuWarmMs}ms " +
+                        "(compatListed=$isListed). Provável fallback/particionamento parcial de tensores INT16 (LiteRT w8a16). " +
+                        "Mantendo CPU-XNNPACK-4T."
+                )
+                gpuReason = "GPU-lenta(${gpuWarmMs}ms>=CPU:${cpuWarmMs}ms)"
+                runCatching { tempGpuCandidate.close() }
+                runCatching { tempDelegate.close() }
             }
         } catch (t: Throwable) {
-            Log.w(TAG, "GpuDelegate indisponível para este modelo; mantendo CPU XNNPACK 4T.", t)
-            runCatching { gpuDelegate?.close() }
+            Log.w(
+                TAG,
+                "[INIT] GPU DESCARTADA POR EXCECAO na etapa '$gpuStage' (cpuWarmMs=${cpuWarmMs}ms): " +
+                    "${t.javaClass.name}: ${t.message}",
+                t
+            )
+            gpuReason = "GPU-erro@$gpuStage:${t.javaClass.simpleName}"
+            runCatching { tempGpuCandidate?.close() }
+            runCatching { tempDelegate?.close() }
             gpuDelegate = null
         }
 
         interpreter = selectedInterpreter
+        gpuDiagnosticSummary = gpuReason
 
-        // 2) Inspeciona e valida inputTensor e outputTensor reais do modelo
+        // 3) Inspeciona e valida inputTensor e outputTensor reais do modelo
         val inTensor = interpreter.getInputTensor(0)
         val outTensor = interpreter.getOutputTensor(0)
         val inShape = inTensor.shape()     // LiteRT ai-edge-torch: [1, 3, 640, 640] | onnx2tf: [1, 640, 640, 3]
@@ -194,7 +253,8 @@ class Yolo11TfliteDetector(context: Context, modelAsset: String = "best_640_fp16
                 "DataType do inputTensor não suportado: $inputDataType (shape=$inShapeSummary)"
             )
         }
-        val expectedInBytes = 1 * inputC * inputH * inputW * inElemBytes
+        val inTotalElements = 1 * inputC * inputH * inputW
+        val expectedInBytes = inTotalElements * inElemBytes
         require(inTensor.numBytes() == expectedInBytes) {
             "Bytes do inputTensor (${inTensor.numBytes()}) != esperado ($expectedInBytes) p/ shape=$inShapeSummary ($inputDataType)"
         }
@@ -217,8 +277,9 @@ class Yolo11TfliteDetector(context: Context, modelAsset: String = "best_640_fp16
 
         Log.i(
             TAG,
-            "Modelo carregado [$backendName] | Input=$inShapeSummary ($inputDataType, ${inTensor.numBytes()}B) " +
-                "| Output=$outShapeSummary ($outputDataType, ${outTensor.numBytes()}B)"
+            "[INIT] Modelo pronto [$backendName] ($gpuDiagnosticSummary) | " +
+                "Input=$inShapeSummary ($inputDataType, ${inTensor.numBytes()}B) | " +
+                "Output=$outShapeSummary ($outputDataType, ${outTensor.numBytes()}B)"
         )
 
         letterboxBmp = Bitmap.createBitmap(inputW, inputH, Bitmap.Config.ARGB_8888)
@@ -226,11 +287,19 @@ class Yolo11TfliteDetector(context: Context, modelAsset: String = "best_640_fp16
         pixels = IntArray(inputW * inputH)
 
         inputBuffer = ByteBuffer.allocateDirect(inTensor.numBytes()).order(ByteOrder.nativeOrder())
-        inputFloatBuffer = if (inputDataType == DataType.FLOAT32) inputBuffer.asFloatBuffer() else null
+        if (inputDataType == DataType.FLOAT32) {
+            inputFloatBuffer = inputBuffer.asFloatBuffer()
+            stagingInFloats = FloatArray(inTotalElements)
+            stagingInBytes = null
+        } else {
+            inputFloatBuffer = null
+            stagingInFloats = null
+            stagingInBytes = ByteArray(inTotalElements)
+        }
 
         outputBuffer = ByteBuffer.allocateDirect(outTensor.numBytes()).order(ByteOrder.nativeOrder())
         outputFloatBuffer = if (outputDataType == DataType.FLOAT32) outputBuffer.asFloatBuffer() else null
-        dequantizedOutArray = if (outputDataType != DataType.FLOAT32) FloatArray(outTotalElements) else null
+        stagingOutFloats = FloatArray(outTotalElements)
     }
 
     private fun loadModelBuffer(context: Context, assetName: String): ByteBuffer {
@@ -241,7 +310,6 @@ class Yolo11TfliteDetector(context: Context, modelAsset: String = "best_640_fp16
                 }
             }
         } catch (_: Exception) {
-            // Fallback seguro caso o asset tenha sido comprimido
             val bytes = context.assets.open(assetName).use { it.readBytes() }
             ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.nativeOrder()).apply {
                 put(bytes)
@@ -275,7 +343,11 @@ class Yolo11TfliteDetector(context: Context, modelAsset: String = "best_640_fp16
         if (outputLayout == OutputLayout.UNSUPPORTED) {
             return PocResult(
                 inferenceMs = 0L,
+                prepMs = 0L,
+                runMs = 0L,
+                postMs = 0L,
                 backend = backendName,
+                gpuStatus = gpuDiagnosticSummary,
                 outShapeStr = outShapeSummary,
                 stones = emptyList(),
                 maxRawConf = 0f,
@@ -284,28 +356,36 @@ class Yolo11TfliteDetector(context: Context, modelAsset: String = "best_640_fp16
             )
         }
 
-        // 1) Recorta eventual rowStride da GPU (validSrcW x validSrcH) e aplica Letterbox em 1 único passo
+        // ==================== ETAPA 1: PREP ====================
         val scale = min(inputW.toFloat() / validSrcW, inputH.toFloat() / validSrcH)
         val newW = max(1, (validSrcW * scale).toInt())
         val newH = max(1, (validSrcH * scale).toInt())
         val padX = (inputW - newW) / 2
         val padY = (inputH - newH) / 2
 
-        srcRect.set(0, 0, validSrcW, validSrcH)
-        dstRect.set(padX, padY, padX + newW, padY + newH)
+        // Se o VirtualDisplay já entregou na escala exata (ex.: 640x288), lê direto sem passar por Canvas!
+        if (newW == validSrcW && newH == validSrcH) {
+            rawBufferBitmap.getPixels(pixels, 0, newW, 0, 0, newW, newH)
+        } else {
+            srcRect.set(0, 0, validSrcW, validSrcH)
+            dstRect.set(0, 0, newW, newH)
+            canvas.drawBitmap(rawBufferBitmap, srcRect, dstRect, resizePaint)
+            letterboxBmp.getPixels(pixels, 0, newW, 0, 0, newW, newH)
+        }
 
-        canvas.drawRect(0f, 0f, inputW.toFloat(), inputH.toFloat(), bgPaint)
-        canvas.drawBitmap(rawBufferBitmap, srcRect, dstRect, null)
-
-        letterboxBmp.getPixels(pixels, 0, inputW, 0, 0, inputW, inputH)
-        val nonBlackPair = fillInputBuffer(padX, padY, newW, newH)
-        val usefulPixels = nonBlackPair.first
-        val nonBlack = nonBlackPair.second
+        val (usefulPixels, nonBlack) = fillInputBufferFast(padX, padY, newW, newH)
+        val tAfterPrep = SystemClock.elapsedRealtime()
+        val prepMs = tAfterPrep - t0
 
         if (usefulPixels > 0 && nonBlack < usefulPixels / 200) {
+            Log.w(TAG, "[FRAME] Tela preta detectada (prep=${prepMs}ms)")
             return PocResult(
-                inferenceMs = SystemClock.elapsedRealtime() - t0,
+                inferenceMs = prepMs,
+                prepMs = prepMs,
+                runMs = 0L,
+                postMs = 0L,
                 backend = backendName,
+                gpuStatus = gpuDiagnosticSummary,
                 outShapeStr = outShapeSummary,
                 stones = emptyList(),
                 maxRawConf = 0f,
@@ -313,19 +393,23 @@ class Yolo11TfliteDetector(context: Context, modelAsset: String = "best_640_fp16
             )
         }
 
-        // 2) Inferência TFLite
+        // ==================== ETAPA 2: RUN ====================
         inputBuffer.rewind()
         outputBuffer.rewind()
         interpreter.run(inputBuffer, outputBuffer)
-        val floats = readOutputFloats()
+        val tAfterRun = SystemClock.elapsedRealtime()
+        val runMs = tAfterRun - tAfterPrep
 
-        // Escalas exatas p/ reversão sem erro de arredondamento inteiro
+        // ==================== ETAPA 3: POST ====================
+        val floats = readOutputFloatsArray()
+
+        // Escalas exatas p/ reversão para a resolução física da tela (ex.: 2712x1220)
         val actualScaleX = newW.toFloat() / validSrcW
         val actualScaleY = newH.toFloat() / validSrcH
         val screenScaleX = realScreenW.toFloat() / validSrcW
         val screenScaleY = realScreenH.toFloat() / validSrcH
 
-        val candidates = mutableListOf<Pair<RectF, StoneBox>>()
+        candidatesBuffer.clear()
         var maxRawConf = 0f
 
         when (outputLayout) {
@@ -336,7 +420,7 @@ class Yolo11TfliteDetector(context: Context, modelAsset: String = "best_640_fp16
                     var bestCls = 0
                     var bestScore = 0f
                     for (c in 4 until channels) {
-                        val s = floats.get(c * anchors + a)
+                        val s = floats[c * anchors + a]
                         if (s > bestScore) {
                             bestScore = s
                             bestCls = c - 4
@@ -345,14 +429,14 @@ class Yolo11TfliteDetector(context: Context, modelAsset: String = "best_640_fp16
                     if (bestScore > maxRawConf) maxRawConf = bestScore
                     if (bestScore < confThreshold) continue
 
-                    val cx = floats.get(0 * anchors + a)
-                    val cy = floats.get(1 * anchors + a)
-                    val bw = floats.get(2 * anchors + a)
-                    val bh = floats.get(3 * anchors + a)
+                    val cx = floats[a]
+                    val cy = floats[anchors + a]
+                    val bw = floats[2 * anchors + a]
+                    val bh = floats[3 * anchors + a]
                     addCandidate(
                         cx, cy, bw, bh, bestScore, bestCls,
                         padX, padY, actualScaleX, actualScaleY,
-                        validSrcW, validSrcH, screenScaleX, screenScaleY, candidates
+                        validSrcW, validSrcH, screenScaleX, screenScaleY
                     )
                 }
             }
@@ -365,7 +449,7 @@ class Yolo11TfliteDetector(context: Context, modelAsset: String = "best_640_fp16
                     var bestCls = 0
                     var bestScore = 0f
                     for (c in 4 until channels) {
-                        val s = floats.get(base + c)
+                        val s = floats[base + c]
                         if (s > bestScore) {
                             bestScore = s
                             bestCls = c - 4
@@ -374,14 +458,14 @@ class Yolo11TfliteDetector(context: Context, modelAsset: String = "best_640_fp16
                     if (bestScore > maxRawConf) maxRawConf = bestScore
                     if (bestScore < confThreshold) continue
 
-                    val cx = floats.get(base + 0)
-                    val cy = floats.get(base + 1)
-                    val bw = floats.get(base + 2)
-                    val bh = floats.get(base + 3)
+                    val cx = floats[base]
+                    val cy = floats[base + 1]
+                    val bw = floats[base + 2]
+                    val bh = floats[base + 3]
                     addCandidate(
                         cx, cy, bw, bh, bestScore, bestCls,
                         padX, padY, actualScaleX, actualScaleY,
-                        validSrcW, validSrcH, screenScaleX, screenScaleY, candidates
+                        validSrcW, validSrcH, screenScaleX, screenScaleY
                     )
                 }
             }
@@ -390,14 +474,14 @@ class Yolo11TfliteDetector(context: Context, modelAsset: String = "best_640_fp16
                 val maxDet = outShape[1]
                 for (i in 0 until maxDet) {
                     val base = i * 6
-                    val score = floats.get(base + 4)
+                    val score = floats[base + 4]
                     if (score > maxRawConf) maxRawConf = score
                     if (score < confThreshold) continue
-                    var x1 = floats.get(base + 0)
-                    var y1 = floats.get(base + 1)
-                    var x2 = floats.get(base + 2)
-                    var y2 = floats.get(base + 3)
-                    val cls = floats.get(base + 5).toInt()
+                    var x1 = floats[base]
+                    var y1 = floats[base + 1]
+                    var x2 = floats[base + 2]
+                    var y2 = floats[base + 3]
+                    val cls = floats[base + 5].toInt()
                     if (x2 <= 1.5f && y2 <= 1.5f) {
                         x1 *= inputW; x2 *= inputW
                         y1 *= inputH; y2 *= inputH
@@ -406,12 +490,10 @@ class Yolo11TfliteDetector(context: Context, modelAsset: String = "best_640_fp16
                     val cy = (y1 + y2) * 0.5f
                     val unpadCx = ((cx - padX) / actualScaleX).coerceIn(0f, validSrcW.toFloat())
                     val unpadCy = ((cy - padY) / actualScaleY).coerceIn(0f, validSrcH.toFloat())
-                    candidates.add(
-                        RectF(x1, y1, x2, y2) to StoneBox(
-                            unpadCx * screenScaleX,
-                            unpadCy * screenScaleY,
-                            score,
-                            cls
+                    candidatesBuffer.add(
+                        Candidate(
+                            RectF(x1, y1, x2, y2),
+                            StoneBox(unpadCx * screenScaleX, unpadCy * screenScaleY, score, cls)
                         )
                     )
                 }
@@ -421,23 +503,41 @@ class Yolo11TfliteDetector(context: Context, modelAsset: String = "best_640_fp16
         }
 
         val finalStones = if (outputLayout == OutputLayout.POST_NMS) {
-            candidates.map { it.second }
+            candidatesBuffer.map { it.box }
         } else {
-            nms(candidates, iouThreshold = 0.45f)
+            nms(candidatesBuffer, iouThreshold = 0.45f)
         }
 
-        // Ordena pela distância ao centro da tela (mesma regra do vision.py no PC)
         val centerX = realScreenW * 0.5f
         val centerY = realScreenH * 0.5f
-        val sortedByCenter = finalStones.sortedBy {
-            val dx = it.screenCenterX - centerX
-            val dy = it.screenCenterY - centerY
-            dx * dx + dy * dy
+        val sortedByCenter = if (finalStones.size <= 1) {
+            finalStones
+        } else {
+            finalStones.sortedBy {
+                val dx = it.screenCenterX - centerX
+                val dy = it.screenCenterY - centerY
+                dx * dx + dy * dy
+            }
         }
 
+        val tEnd = SystemClock.elapsedRealtime()
+        val postMs = tEnd - tAfterRun
+        val totalMs = tEnd - t0
+
+        Log.i(
+            TAG,
+            "[TIMING] backend=$backendName total=${totalMs}ms (prep=${prepMs}ms | run=${runMs}ms | post=${postMs}ms) " +
+                "| src=${validSrcW}x${validSrcH}->${newW}x${newH} screen=${realScreenW}x${realScreenH} " +
+                "| stones=${sortedByCenter.size} maxRaw=${"%.3f".format(maxRawConf)}"
+        )
+
         return PocResult(
-            inferenceMs = SystemClock.elapsedRealtime() - t0,
+            inferenceMs = totalMs,
+            prepMs = prepMs,
+            runMs = runMs,
+            postMs = postMs,
             backend = backendName,
+            gpuStatus = gpuDiagnosticSummary,
             outShapeStr = outShapeSummary,
             stones = sortedByCenter,
             maxRawConf = maxRawConf,
@@ -446,103 +546,142 @@ class Yolo11TfliteDetector(context: Context, modelAsset: String = "best_640_fp16
     }
 
     /**
-     * Preenche inputBuffer respeitando exatamente:
-     *  - shape & layout: NCHW ([1, 3, H, W] planar RGB) ou NHWC ([1, H, W, 3] intercalado RGB)
-     *  - dataType: FLOAT32 (0.0..1.0) ou UINT8/INT8 quantizado
+     * Pré-processamento otimizado:
+     *  - Inicializa as barras cinzas (114/255) apenas quando a geometria muda (1x por rotação).
+     *  - Percorre somente a janela ativa (newW x newH, ex.: 640x288 = 184k px em vez de 409k px), sem divisão inteira.
+     *  - Transfere para o DirectByteBuffer em 1 único bloco nativo (memcpy).
      */
-    private fun fillInputBuffer(padX: Int, padY: Int, newW: Int, newH: Int): Pair<Int, Int> {
+    private fun fillInputBufferFast(padX: Int, padY: Int, newW: Int, newH: Int): Pair<Int, Int> {
         val planeSize = inputW * inputH
-        val padXEnd = padX + newW
-        val padYEnd = padY + newH
-        var usefulPixels = 0
+        val activePixels = newW * newH
         var nonBlack = 0
 
+        val geomChanged = (padX != cachedPadX || padY != cachedPadY || newW != cachedNewW || newH != cachedNewH)
+        if (geomChanged) {
+            cachedPadX = padX
+            cachedPadY = padY
+            cachedNewW = newW
+            cachedNewH = newH
+        }
+
         if (inputDataType == DataType.FLOAT32) {
-            val fb = inputFloatBuffer!!
+            val staging = stagingInFloats!!
+            if (geomChanged) {
+                Arrays.fill(staging, GRAY_114_NORM)
+            }
+            val lut = FLOAT_LUT
+
             if (inputLayout == InputLayout.NCHW) {
-                // Planar RGB: [R0..Rn, G0..Gn, B0..Bn] -> shape [1, 3, 640, 640]
+                // Planar RGB: [1, 3, inputH, inputW]
                 val planeG = planeSize
                 val planeB = planeSize * 2
-                for (i in 0 until planeSize) {
-                    val px = pixels[i]
-                    val r = (px shr 16) and 0xFF
-                    val g = (px shr 8) and 0xFF
-                    val b = px and 0xFF
-                    val y = i / inputW
-                    val x = i - y * inputW
-                    if (x in padX until padXEnd && y in padY until padYEnd) {
-                        usefulPixels++
+                var srcIdx = 0
+                for (row in 0 until newH) {
+                    var dstIdx = (padY + row) * inputW + padX
+                    for (col in 0 until newW) {
+                        val px = pixels[srcIdx++]
+                        val r = (px shr 16) and 0xFF
+                        val g = (px shr 8) and 0xFF
+                        val b = px and 0xFF
                         if ((r or g or b) > 10) nonBlack++
+                        staging[dstIdx] = lut[r]
+                        staging[planeG + dstIdx] = lut[g]
+                        staging[planeB + dstIdx] = lut[b]
+                        dstIdx++
                     }
-                    fb.put(i, r * INV_255)
-                    fb.put(planeG + i, g * INV_255)
-                    fb.put(planeB + i, b * INV_255)
                 }
             } else {
-                // Intercalado RGB: [R0, G0, B0, R1, G1, B1, ...] -> shape [1, 640, 640, 3]
-                for (i in 0 until planeSize) {
-                    val px = pixels[i]
-                    val r = (px shr 16) and 0xFF
-                    val g = (px shr 8) and 0xFF
-                    val b = px and 0xFF
-                    val y = i / inputW
-                    val x = i - y * inputW
-                    if (x in padX until padXEnd && y in padY until padYEnd) {
-                        usefulPixels++
+                // Intercalado RGB: [1, inputH, inputW, 3]
+                var srcIdx = 0
+                for (row in 0 until newH) {
+                    var dstBase = ((padY + row) * inputW + padX) * 3
+                    for (col in 0 until newW) {
+                        val px = pixels[srcIdx++]
+                        val r = (px shr 16) and 0xFF
+                        val g = (px shr 8) and 0xFF
+                        val b = px and 0xFF
                         if ((r or g or b) > 10) nonBlack++
+                        staging[dstBase] = lut[r]
+                        staging[dstBase + 1] = lut[g]
+                        staging[dstBase + 2] = lut[b]
+                        dstBase += 3
                     }
-                    val base = i * 3
-                    fb.put(base, r * INV_255)
-                    fb.put(base + 1, g * INV_255)
-                    fb.put(base + 2, b * INV_255)
                 }
             }
+
+            // Cópia única em bloco para a memória nativa do DirectByteBuffer
+            val fb = inputFloatBuffer!!
+            fb.clear()
+            fb.put(staging, 0, staging.size)
         } else {
+            val staging = stagingInBytes!!
             val isSigned = (inputDataType == DataType.INT8)
             val minQ = if (isSigned) -128 else 0
             val maxQ = if (isSigned) 127 else 255
             val scale = if (inQuantScale > 0f) inQuantScale else INV_255
             val zp = inQuantZeroPoint
-            val planeG = planeSize
-            val planeB = planeSize * 2
 
-            for (i in 0 until planeSize) {
-                val px = pixels[i]
-                val r = (px shr 16) and 0xFF
-                val g = (px shr 8) and 0xFF
-                val b = px and 0xFF
-                val y = i / inputW
-                val x = i - y * inputW
-                if (x in padX until padXEnd && y in padY until padYEnd) {
-                    usefulPixels++
-                    if ((r or g or b) > 10) nonBlack++
+            if (geomChanged) {
+                val grayQ = ((GRAY_114_NORM / scale).roundToInt() + zp).coerceIn(minQ, maxQ).toByte()
+                Arrays.fill(staging, grayQ)
+            }
+
+            val qLut = ByteArray(256) { v ->
+                (((v * INV_255) / scale).roundToInt() + zp).coerceIn(minQ, maxQ).toByte()
+            }
+
+            if (inputLayout == InputLayout.NCHW) {
+                val planeG = planeSize
+                val planeB = planeSize * 2
+                var srcIdx = 0
+                for (row in 0 until newH) {
+                    var dstIdx = (padY + row) * inputW + padX
+                    for (col in 0 until newW) {
+                        val px = pixels[srcIdx++]
+                        val r = (px shr 16) and 0xFF
+                        val g = (px shr 8) and 0xFF
+                        val b = px and 0xFF
+                        if ((r or g or b) > 10) nonBlack++
+                        staging[dstIdx] = qLut[r]
+                        staging[planeG + dstIdx] = qLut[g]
+                        staging[planeB + dstIdx] = qLut[b]
+                        dstIdx++
+                    }
                 }
-                val qr = (((r * INV_255) / scale).roundToInt() + zp).coerceIn(minQ, maxQ).toByte()
-                val qg = (((g * INV_255) / scale).roundToInt() + zp).coerceIn(minQ, maxQ).toByte()
-                val qb = (((b * INV_255) / scale).roundToInt() + zp).coerceIn(minQ, maxQ).toByte()
-
-                if (inputLayout == InputLayout.NCHW) {
-                    inputBuffer.put(i, qr)
-                    inputBuffer.put(planeG + i, qg)
-                    inputBuffer.put(planeB + i, qb)
-                } else {
-                    val base = i * 3
-                    inputBuffer.put(base, qr)
-                    inputBuffer.put(base + 1, qg)
-                    inputBuffer.put(base + 2, qb)
+            } else {
+                var srcIdx = 0
+                for (row in 0 until newH) {
+                    var dstBase = ((padY + row) * inputW + padX) * 3
+                    for (col in 0 until newW) {
+                        val px = pixels[srcIdx++]
+                        val r = (px shr 16) and 0xFF
+                        val g = (px shr 8) and 0xFF
+                        val b = px and 0xFF
+                        if ((r or g or b) > 10) nonBlack++
+                        staging[dstBase] = qLut[r]
+                        staging[dstBase + 1] = qLut[g]
+                        staging[dstBase + 2] = qLut[b]
+                        dstBase += 3
+                    }
                 }
             }
+
+            inputBuffer.clear()
+            inputBuffer.put(staging, 0, staging.size)
         }
 
-        return usefulPixels to nonBlack
+        return activePixels to nonBlack
     }
 
-    private fun readOutputFloats(): FloatBuffer {
-        outputBuffer.rewind()
+    private fun readOutputFloatsArray(): FloatArray {
+        val dst = stagingOutFloats
         if (outputDataType == DataType.FLOAT32) {
-            return outputFloatBuffer!!.apply { rewind() }
+            val fb = outputFloatBuffer!!
+            fb.clear()
+            fb.get(dst, 0, outTotalElements)
+            return dst
         }
-        val dst = dequantizedOutArray!!
+        outputBuffer.rewind()
         val scale = if (outQuantScale > 0f) outQuantScale else 1.0f
         val zp = outQuantZeroPoint
         val signed = (outputDataType == DataType.INT8)
@@ -551,7 +690,7 @@ class Yolo11TfliteDetector(context: Context, modelAsset: String = "best_640_fp16
             val q = if (signed) raw else (raw and 0xFF)
             dst[i] = (q - zp) * scale
         }
-        return FloatBuffer.wrap(dst)
+        return dst
     }
 
     private fun addCandidate(
@@ -568,21 +707,18 @@ class Yolo11TfliteDetector(context: Context, modelAsset: String = "best_640_fp16
         validSrcW: Int,
         validSrcH: Int,
         screenScaleX: Float,
-        screenScaleY: Float,
-        outList: MutableList<Pair<RectF, StoneBox>>
+        screenScaleY: Float
     ) {
         var cx = rawCx
         var cy = rawCy
         var bw = rawW
         var bh = rawH
-        // Se coordenadas vierem normalizadas (0..1), escala p/ pixels do tensor (640x640)
         if (cx <= 1.5f && cy <= 1.5f && bw <= 1.5f && bh <= 1.5f) {
             cx *= inputW
             cy *= inputH
             bw *= inputW
             bh *= inputH
         }
-        // Ignora predições degeneradas ou cujo centro esteja nas barras cinzas do letterbox
         if (bw < 4f || bh < 4f) return
         if (cx < padX || cx > (inputW - padX) || cy < padY || cy > (inputH - padY)) return
 
@@ -592,23 +728,24 @@ class Yolo11TfliteDetector(context: Context, modelAsset: String = "best_640_fp16
         val realY = unpadCy * screenScaleY
 
         val rect = RectF(cx - bw * 0.5f, cy - bh * 0.5f, cx + bw * 0.5f, cy + bh * 0.5f)
-        outList.add(rect to StoneBox(realX, realY, score, clsId))
+        candidatesBuffer.add(Candidate(rect, StoneBox(realX, realY, score, clsId)))
     }
 
-    private fun nms(items: List<Pair<RectF, StoneBox>>, iouThreshold: Float): List<StoneBox> {
-        val sorted = items.sortedByDescending { it.second.conf }
-        val selected = mutableListOf<Pair<RectF, StoneBox>>()
+    private fun nms(items: List<Candidate>, iouThreshold: Float): List<StoneBox> {
+        if (items.isEmpty()) return emptyList()
+        val sorted = items.sortedByDescending { it.box.conf }
+        val selected = ArrayList<Candidate>(sorted.size)
         for (cand in sorted) {
             var overlaps = false
             for (kept in selected) {
-                if (iou(cand.first, kept.first) > iouThreshold) {
+                if (iou(cand.rect, kept.rect) > iouThreshold) {
                     overlaps = true
                     break
                 }
             }
             if (!overlaps) selected.add(cand)
         }
-        return selected.map { it.second }
+        return selected.map { it.box }
     }
 
     private fun iou(a: RectF, b: RectF): Float {
