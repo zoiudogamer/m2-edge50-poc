@@ -39,9 +39,11 @@ class AutomationController(
 ) {
     companion object {
         private const val TAG = "M2POC"
-        private val THRESHOLD_PRESETS = floatArrayOf(0.45f, 0.35f, 0.25f, 0.55f)
+        const val MIN_DETECTION_FLOOR = 0.05f
+        private val THRESHOLD_PRESETS = floatArrayOf(0.45f, 0.35f, 0.25f, 0.10f, 0.05f)
         private const val OVERLAY_PADDING_PX = 28f
         private const val STABILITY_RADIUS_PX = 140f
+        private const val TOP_CONF_BAND_DELTA = 0.08f
     }
 
     // DESLIGADO por padrão (requisito obrigatório de segurança)
@@ -62,7 +64,7 @@ class AutomationController(
         private set
 
     @Volatile
-    var tapDurationMs: Long = 100L // 100ms (tap simples) ou 2150ms (long press ~2s na pedra)
+    var tapDurationMs: Long = 2150L // Padrão: Hold:2150ms (long press ~2s na pedra); alternável p/ 100ms
         private set
 
     private var thresholdIdx = 0
@@ -183,10 +185,10 @@ class AutomationController(
             )
         }
 
-        // 2) Candidato acima do limiar confThreshold
-        val thr = confThreshold
-        val cand = res.stones.firstOrNull { it.conf >= thr }
-        if (cand == null) {
+        // 2) Candidatos acima do limiar confThreshold (respeitando piso mínimo 0.05f)
+        val thr = confThreshold.coerceAtLeast(MIN_DETECTION_FLOOR)
+        val aboveThr = res.stones.filter { it.conf >= thr }
+        if (aboveThr.isEmpty()) {
             resetStability()
             val reason = "NO_TARGET_GE_${"%.2f".format(thr)}"
             logDecision(currentMode, "SKIP", reason, res.maxRawConf, -1f, -1f)
@@ -202,58 +204,73 @@ class AutomationController(
             )
         }
 
-        val x = cand.screenCenterX
-        val y = cand.screenCenterY
-        val conf = cand.conf
-
-        // 3) Zona de exclusão do próprio overlay (+ margem de segurança)
-        if (!overlayBoundsOnScreen.isEmpty) {
-            val safeOverlay = RectF(
+        // 3 & 4) Filtra candidatos contra OVERLAY_ZONE e EDGE_MARGIN (não descarta o frame se outro candidato for válido)
+        val safeOverlay = if (!overlayBoundsOnScreen.isEmpty) {
+            RectF(
                 overlayBoundsOnScreen.left - OVERLAY_PADDING_PX,
                 overlayBoundsOnScreen.top - OVERLAY_PADDING_PX,
                 overlayBoundsOnScreen.right + OVERLAY_PADDING_PX,
                 overlayBoundsOnScreen.bottom + OVERLAY_PADDING_PX
             )
-            if (safeOverlay.contains(x, y)) {
-                resetStability()
-                logDecision(currentMode, "SKIP", "OVERLAY_ZONE", conf, x, y)
-                return AutoDecision(
-                    mode = currentMode,
-                    action = "SKIP",
-                    reason = "OVERLAY_ZONE",
-                    crosshairState = CrosshairState.HIDDEN,
-                    targetX = x,
-                    targetY = y,
-                    targetConf = conf,
-                    tapCount = tapCount,
-                    lastTapSummary = lastTapSummary,
-                    a11yActive = a11yActive
-                )
-            }
-        }
+        } else null
 
-        // 4) Margem de exclusão das bordas da tela (barra de status, gestos do sistema e cantos do HUD)
         val marginX = max(90f, screenW * 0.045f)
         val marginTop = max(72f, screenH * 0.065f)
         val marginBottom = max(80f, screenH * 0.075f)
-        if (x < marginX || x > (screenW - marginX) || y < marginTop || y > (screenH - marginBottom)) {
+
+        val playableCandidates = ArrayList<StoneBox>(aboveThr.size)
+        var firstRejected: StoneBox? = null
+        var firstRejectReason: String? = null
+
+        for (item in aboveThr) {
+            val ix = item.screenCenterX
+            val iy = item.screenCenterY
+            if (safeOverlay != null && safeOverlay.contains(ix, iy)) {
+                if (firstRejected == null) {
+                    firstRejected = item
+                    firstRejectReason = "OVERLAY_ZONE"
+                }
+                continue
+            }
+            if (ix < marginX || ix > (screenW - marginX) || iy < marginTop || iy > (screenH - marginBottom)) {
+                if (firstRejected == null) {
+                    firstRejected = item
+                    firstRejectReason = "EDGE_MARGIN"
+                }
+                continue
+            }
+            playableCandidates.add(item)
+        }
+
+        if (playableCandidates.isEmpty()) {
             resetStability()
-            logDecision(currentMode, "SKIP", "EDGE_MARGIN", conf, x, y)
+            val rej = firstRejected!!
+            val rejReason = firstRejectReason ?: "EDGE_MARGIN"
+            val chState = if (rejReason == "OVERLAY_ZONE") CrosshairState.HIDDEN else CrosshairState.PENDING_LOCK
+            logDecision(currentMode, "SKIP", rejReason, rej.conf, rej.screenCenterX, rej.screenCenterY)
             return AutoDecision(
                 mode = currentMode,
                 action = "SKIP",
-                reason = "EDGE_MARGIN",
-                crosshairState = CrosshairState.PENDING_LOCK,
-                targetX = x,
-                targetY = y,
-                targetConf = conf,
+                reason = rejReason,
+                crosshairState = chState,
+                targetX = rej.screenCenterX,
+                targetY = rej.screenCenterY,
+                targetConf = rej.conf,
                 tapCount = tapCount,
                 lastTapSummary = lastTapSummary,
                 a11yActive = a11yActive
             )
         }
 
-        // 5) Trava de estabilidade espacial (>= N leituras próximas)
+        // Em thresholds muito baixos (0.10/0.05), prioriza a faixa de maior confiança e desempata pelo mais próximo do centro
+        val maxPlayableConf = playableCandidates.maxOf { it.conf }
+        val cand = playableCandidates.first { it.conf >= maxPlayableConf - TOP_CONF_BAND_DELTA }
+
+        val x = cand.screenCenterX
+        val y = cand.screenCenterY
+        val conf = cand.conf
+
+        // 5) Trava de estabilidade espacial (quando Stab:1x, reqHits == 1 -> primeiro candidato válido já passa direto)
         if (lastCandidateX >= 0f && hypot(x - lastCandidateX, y - lastCandidateY) <= STABILITY_RADIUS_PX) {
             stabilityStreak += 1
         } else {
@@ -263,7 +280,7 @@ class AutomationController(
         lastCandidateY = y
 
         val reqHits = requiredStabilityHits
-        if (stabilityStreak < reqHits) {
+        if (reqHits > 1 && stabilityStreak < reqHits) {
             val reason = "UNSTABLE_${stabilityStreak}_OF_$reqHits"
             logDecision(currentMode, "SKIP", reason, conf, x, y)
             return AutoDecision(

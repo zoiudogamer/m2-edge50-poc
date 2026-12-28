@@ -213,7 +213,7 @@ class VisionPocService : Service() {
             refreshControlBarUi()
         }
 
-        durBtnView = makePillButton("Tap:100ms", 0xFF1E3A8A.toInt()) {
+        durBtnView = makePillButton("Hold:2150ms", 0xFF1E3A8A.toInt()) {
             automation?.toggleTapDuration()
             refreshControlBarUi()
         }
@@ -490,15 +490,19 @@ class VisionPocService : Service() {
                 plane.buffer.rewind()
                 frameBitmap!!.copyPixelsFromBuffer(plane.buffer)
 
-                val activeThr = automation?.confThreshold ?: 0.45f
+                // Decodifica até o piso mínimo (0.05f) para que ajustes de Thr durante a inferência (~2s) tenham efeito imediato
                 val res = detector!!.detect(
                     rawBufferBitmap = frameBitmap!!,
                     validSrcW = imgW,
                     validSrcH = imgH,
                     realScreenW = curRealW,
                     realScreenH = curRealH,
-                    confThreshold = activeThr
+                    confThreshold = AutomationController.MIN_DETECTION_FLOOR
                 )
+
+                val activeThr = (automation?.confThreshold ?: 0.45f)
+                    .coerceAtLeast(AutomationController.MIN_DETECTION_FLOOR)
+                val visibleStones = res.stones.filter { it.conf >= activeThr }
 
                 val decision = automation!!.evaluate(
                     res = res,
@@ -511,13 +515,13 @@ class VisionPocService : Service() {
                     res.errorMsg != null -> Color.YELLOW to "AVISO: ${res.errorMsg}"
                     res.isBlackFrame -> Color.RED to "TELA PRETA (selecione 'Tela inteira' no popup) | ${res.backend}"
                     else -> {
-                        val nearest = res.stones.firstOrNull()
+                        val nearest = visibleStones.firstOrNull()
                         val targetTxt = if (nearest != null) {
                             " | Alvo1:(${nearest.screenCenterX.toInt()},${nearest.screenCenterY.toInt()}) c=${"%.2f".format(nearest.conf)}"
                         } else ""
                         val txt = "[${res.backend} | ${res.gpuStatus}] " +
                             "prep/run/post:${res.prepMs}/${res.runMs}/${res.postMs}ms (tot:${res.inferenceMs}ms) | " +
-                            "Pedras:${res.stones.size}$targetTxt | maxRaw:${"%.2f".format(res.maxRawConf)}"
+                            "Pedras:${visibleStones.size}$targetTxt | maxRaw:${"%.2f".format(res.maxRawConf)}"
                         Color.GREEN to txt
                     }
                 }
