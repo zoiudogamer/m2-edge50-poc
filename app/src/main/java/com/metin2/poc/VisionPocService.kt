@@ -1,5 +1,6 @@
 package com.metin2.poc
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
@@ -16,6 +17,8 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.RectF
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.Icon
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -31,10 +34,13 @@ import android.os.Process
 import android.provider.Settings
 import android.util.Log
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
+import kotlin.math.hypot
 
 class VisionPocService : Service() {
 
@@ -43,6 +49,7 @@ class VisionPocService : Service() {
         private const val LOOP_INTERVAL_MS = 330L // ~3.0 FPS (idêntico ao LOOP_DELAY=0.35s do PC)
         private const val TARGET_CAPTURE_MAX_DIM = 640 // Escala direto no VirtualDisplay p/ evitar downscale em CPU
         private const val CROSSHAIR_SIZE_PX = 96
+        private const val BUBBLE_SIZE_DP = 46
     }
 
     private var projection: MediaProjection? = null
@@ -57,6 +64,7 @@ class VisionPocService : Service() {
 
     private var windowManager: WindowManager? = null
     private var hudContainer: LinearLayout? = null
+    private var hudParams: WindowManager.LayoutParams? = null
     private var visionTextView: TextView? = null
     private var autoTextView: TextView? = null
     private var modeBtnView: TextView? = null
@@ -64,6 +72,10 @@ class VisionPocService : Service() {
     private var stabBtnView: TextView? = null
     private var durBtnView: TextView? = null
     private var a11yBtnView: TextView? = null
+
+    private var bubbleView: TextView? = null
+    private var bubbleParams: WindowManager.LayoutParams? = null
+    private var bubbleDrawable: GradientDrawable? = null
 
     private var crosshairView: CrosshairMarkerView? = null
     private var crosshairParams: WindowManager.LayoutParams? = null
@@ -121,6 +133,7 @@ class VisionPocService : Service() {
         }
 
         setupOverlayHud()
+        setupFloatingBubble()
         setupCrosshairOverlay()
         startCapturePipeline(resultCode, resultData)
         return START_NOT_STICKY
@@ -129,6 +142,15 @@ class VisionPocService : Service() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         workerHandler?.post { syncDisplayGeometryIfNeeded() }
+        mainHandler.post {
+            clampOverlayWindowToScreen(hudContainer, hudParams)
+            clampOverlayWindowToScreen(bubbleView, bubbleParams)
+            updateHudBoundsOnUiThread()
+        }
+    }
+
+    private fun dpToPx(dp: Int): Int {
+        return (dp * resources.displayMetrics.density + 0.5f).toInt()
     }
 
     private fun startAsForeground() {
@@ -160,7 +182,12 @@ class VisionPocService : Service() {
         startForeground(1, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
     }
 
-    private fun makePillButton(label: String, bgColor: Int, onClick: () -> Unit): TextView {
+    private fun makePillButton(
+        label: String,
+        bgColor: Int,
+        marginEndPx: Int = 10,
+        onClick: () -> Unit
+    ): TextView {
         return TextView(this).apply {
             text = label
             textSize = 10.5f
@@ -171,16 +198,142 @@ class VisionPocService : Service() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                marginEnd = 10
+                marginEnd = marginEndPx
             }
             layoutParams = lp
             setOnClickListener { onClick() }
         }
     }
 
+    /**
+     * Listener de arraste livre com touchSlop:
+     *  - Distingue toque simples (onTap) de arraste (ACTION_MOVE > touchSlop).
+     *  - Faz clamp de x/y dentro da resolução real atual da tela (paisagem ou retrato).
+     *  - Sincroniza hudBoundsOnScreen (OVERLAY_ZONE) ao soltar o dedo.
+     */
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachDragTouchListener(
+        dragTriggerView: View,
+        windowRootView: View,
+        windowLayoutParams: WindowManager.LayoutParams,
+        onTap: (() -> Unit)? = null
+    ) {
+        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop.toFloat()
+        var downRawX = 0f
+        var downRawY = 0f
+        var startParamX = 0
+        var startParamY = 0
+        var dragging = false
+
+        dragTriggerView.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    startParamX = windowLayoutParams.x
+                    startParamY = windowLayoutParams.y
+                    dragging = false
+                    true
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downRawX
+                    val dy = event.rawY - downRawY
+                    if (!dragging && hypot(dx, dy) > touchSlop) {
+                        dragging = true
+                    }
+                    if (dragging) {
+                        val (screenW, screenH) = readPhysicalScreenSize()
+                        val viewW = windowRootView.width.coerceAtLeast(1)
+                        val viewH = windowRootView.height.coerceAtLeast(1)
+                        val maxX = (screenW - viewW).coerceAtLeast(0)
+                        val maxY = (screenH - viewH).coerceAtLeast(0)
+
+                        val newX = (startParamX + dx.toInt()).coerceIn(0, maxX)
+                        val newY = (startParamY + dy.toInt()).coerceIn(0, maxY)
+                        if (windowLayoutParams.x != newX || windowLayoutParams.y != newY) {
+                            windowLayoutParams.x = newX
+                            windowLayoutParams.y = newY
+                            runCatching { windowManager?.updateViewLayout(windowRootView, windowLayoutParams) }
+                        }
+                    }
+                    true
+                }
+
+                MotionEvent.ACTION_UP -> {
+                    if (dragging) {
+                        updateHudBoundsOnUiThread()
+                    } else {
+                        onTap?.invoke()
+                    }
+                    dragging = false
+                    true
+                }
+
+                MotionEvent.ACTION_CANCEL -> {
+                    if (dragging) {
+                        updateHudBoundsOnUiThread()
+                    }
+                    dragging = false
+                    true
+                }
+
+                else -> false
+            }
+        }
+    }
+
+    private fun clampOverlayWindowToScreen(view: View?, lp: WindowManager.LayoutParams?) {
+        if (view == null || lp == null || view.visibility != View.VISIBLE) return
+        val (screenW, screenH) = readPhysicalScreenSize()
+        val w = view.width
+        val h = view.height
+        if (w <= 0 || h <= 0) {
+            view.post {
+                clampOverlayWindowToScreen(view, lp)
+                updateHudBoundsOnUiThread()
+            }
+            return
+        }
+        val maxX = (screenW - w).coerceAtLeast(0)
+        val maxY = (screenH - h).coerceAtLeast(0)
+        val clampedX = lp.x.coerceIn(0, maxX)
+        val clampedY = lp.y.coerceIn(0, maxY)
+        if (lp.x != clampedX || lp.y != clampedY) {
+            lp.x = clampedX
+            lp.y = clampedY
+            runCatching { windowManager?.updateViewLayout(view, lp) }
+        }
+    }
+
     private fun setupOverlayHud() {
         if (hudContainer != null) return
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+
+        val dragHandleLabel = TextView(this).apply {
+            text = "⠿ M2 POC (arraste aqui)"
+            textSize = 10f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.rgb(156, 163, 175))
+            setPadding(4, 4, 16, 4)
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f
+            )
+        }
+
+        val minimizeBtn = makePillButton("—", 0xFF4B5563.toInt(), marginEndPx = 0) {
+            minimizeHudToBubble()
+        }
+
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, 4)
+            addView(dragHandleLabel)
+            addView(minimizeBtn)
+        }
 
         visionTextView = TextView(this).apply {
             text = "M2 POC: inicializando modelo YOLO11n..."
@@ -225,7 +378,7 @@ class VisionPocService : Service() {
             startActivity(intent)
         }
 
-        val closeBtn = makePillButton("✕ Sair", 0xFF7F1D1D.toInt()) {
+        val closeBtn = makePillButton("✕ Sair", 0xFF7F1D1D.toInt(), marginEndPx = 0) {
             stopSelf()
         }
 
@@ -240,10 +393,11 @@ class VisionPocService : Service() {
             addView(closeBtn)
         }
 
-        hudContainer = LinearLayout(this).apply {
+        val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(0xD9000000.toInt())
             setPadding(18, 10, 18, 10)
+            addView(headerRow)
             addView(visionTextView)
             addView(autoTextView)
             addView(controlsRow)
@@ -256,15 +410,121 @@ class VisionPocService : Service() {
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
             x = 28
             y = 20
         }
-        windowManager?.addView(hudContainer, params)
+
+        hudContainer = container
+        hudParams = params
+
+        // Permite arrastar pelo cabeçalho, pelos textos informativos ou pelo fundo do painel sem afetar os botões
+        attachDragTouchListener(dragHandleLabel, container, params)
+        attachDragTouchListener(visionTextView!!, container, params)
+        attachDragTouchListener(autoTextView!!, container, params)
+        attachDragTouchListener(container, container, params)
+
+        windowManager?.addView(container, params)
         refreshControlBarUi()
+    }
+
+    private fun setupFloatingBubble() {
+        if (bubbleView != null) return
+        val sizePx = dpToPx(BUBBLE_SIZE_DP)
+        val bg = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(0xE61F2937.toInt())
+            setStroke(dpToPx(2), Color.WHITE)
+        }
+        bubbleDrawable = bg
+
+        val bubble = TextView(this).apply {
+            text = "M2"
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            background = bg
+            visibility = View.GONE
+        }
+
+        val params = WindowManager.LayoutParams(
+            sizePx,
+            sizePx,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = 28
+            y = 20
+        }
+
+        bubbleView = bubble
+        bubbleParams = params
+
+        attachDragTouchListener(
+            dragTriggerView = bubble,
+            windowRootView = bubble,
+            windowLayoutParams = params,
+            onTap = { restoreHudFromBubble() }
+        )
+
+        windowManager?.addView(bubble, params)
+    }
+
+    private fun minimizeHudToBubble() {
+        val hud = hudContainer ?: return
+        val hParams = hudParams ?: return
+        val bubble = bubbleView ?: return
+        val bParams = bubbleParams ?: return
+
+        val (screenW, screenH) = readPhysicalScreenSize()
+        val bSize = dpToPx(BUBBLE_SIZE_DP)
+        bParams.x = hParams.x.coerceIn(0, (screenW - bSize).coerceAtLeast(0))
+        bParams.y = hParams.y.coerceIn(0, (screenH - bSize).coerceAtLeast(0))
+
+        hud.visibility = View.GONE
+        bubble.visibility = View.VISIBLE
+        runCatching { windowManager?.updateViewLayout(bubble, bParams) }
+
+        updateHudBoundsOnUiThread()
+        bubble.post { updateHudBoundsOnUiThread() }
+    }
+
+    private fun restoreHudFromBubble() {
+        val hud = hudContainer ?: return
+        val hParams = hudParams ?: return
+        val bubble = bubbleView ?: return
+        val bParams = bubbleParams ?: return
+
+        val (screenW, screenH) = readPhysicalScreenSize()
+        val knownW = hud.width
+        val knownH = hud.height
+        if (knownW > 0 && knownH > 0) {
+            hParams.x = bParams.x.coerceIn(0, (screenW - knownW).coerceAtLeast(0))
+            hParams.y = bParams.y.coerceIn(0, (screenH - knownH).coerceAtLeast(0))
+        } else {
+            hParams.x = bParams.x.coerceIn(0, screenW)
+            hParams.y = bParams.y.coerceIn(0, screenH)
+        }
+
+        bubble.visibility = View.GONE
+        hud.visibility = View.VISIBLE
+        runCatching { windowManager?.updateViewLayout(hud, hParams) }
+
+        updateHudBoundsOnUiThread()
+        hud.post {
+            clampOverlayWindowToScreen(hud, hParams)
+            updateHudBoundsOnUiThread()
+        }
     }
 
     private fun setupCrosshairOverlay() {
@@ -290,15 +550,28 @@ class VisionPocService : Service() {
     }
 
     private fun updateHudBoundsOnUiThread() {
-        val view = hudContainer ?: return
-        if (view.width <= 0 || view.height <= 0) return
+        val hud = hudContainer
+        val bubble = bubbleView
+        val activeOverlay: View? = when {
+            hud != null && hud.visibility == View.VISIBLE -> hud
+            bubble != null && bubble.visibility == View.VISIBLE -> bubble
+            else -> null
+        }
+        if (activeOverlay == null) {
+            hudBoundsOnScreen = RectF()
+            return
+        }
+        if (activeOverlay.width <= 0 || activeOverlay.height <= 0) {
+            activeOverlay.post { updateHudBoundsOnUiThread() }
+            return
+        }
         val loc = IntArray(2)
-        view.getLocationOnScreen(loc)
+        activeOverlay.getLocationOnScreen(loc)
         hudBoundsOnScreen = RectF(
             loc[0].toFloat(),
             loc[1].toFloat(),
-            (loc[0] + view.width).toFloat(),
-            (loc[1] + view.height).toFloat()
+            (loc[0] + activeOverlay.width).toFloat(),
+            (loc[1] + activeOverlay.height).toFloat()
         )
     }
 
@@ -307,14 +580,15 @@ class VisionPocService : Service() {
         val mode = auto.mode
         val a11yOn = PocAccessibilityService.isActive()
 
+        val modeColor = when (mode) {
+            AutoMode.OFF -> 0xFF374151.toInt()
+            AutoMode.DRY_RUN -> 0xFF0E7490.toInt()
+            AutoMode.LIVE_SINGLE_TAP -> if (a11yOn) 0xFF15803D.toInt() else 0xFFB91C1C.toInt()
+        }
+
         modeBtnView?.text = "AUTO:${mode.shortLabel}"
-        modeBtnView?.setBackgroundColor(
-            when (mode) {
-                AutoMode.OFF -> 0xFF374151.toInt()
-                AutoMode.DRY_RUN -> 0xFF0E7490.toInt()
-                AutoMode.LIVE_SINGLE_TAP -> if (a11yOn) 0xFF15803D.toInt() else 0xFFB91C1C.toInt()
-            }
-        )
+        modeBtnView?.setBackgroundColor(modeColor)
+        bubbleDrawable?.setColor(modeColor)
 
         thrBtnView?.text = "Thr:${"%.2f".format(auto.confThreshold)}"
         stabBtnView?.text = "Stab:${auto.requiredStabilityHits}x"
@@ -556,6 +830,8 @@ class VisionPocService : Service() {
         frameBitmap = null
         crosshairView?.let { runCatching { windowManager?.removeView(it) } }
         crosshairView = null
+        bubbleView?.let { runCatching { windowManager?.removeView(it) } }
+        bubbleView = null
         hudContainer?.let { runCatching { windowManager?.removeView(it) } }
         hudContainer = null
         super.onDestroy()

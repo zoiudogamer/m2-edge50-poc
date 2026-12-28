@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="a11y_service_desc">Executa toques de teste controlados da POC M2Edge50 apenas quando o modo LIVE estiver ativado manualmente no overlay. Tecla Volume - desliga o modo LIVE imediatamente.</string>
+    <string name="app_name">Autofarm</string>
+    <string name="a11y_service_label">Autofarm AutoTap</string>
+    <string name="a11y_service_desc">Executa gestos controlados do Autofarm apenas quando o modo LIVE estiver ativado manualmente no painel flutuante. O botão físico Volume - desativa o modo LIVE imediatamente.</string>
 </resources>
