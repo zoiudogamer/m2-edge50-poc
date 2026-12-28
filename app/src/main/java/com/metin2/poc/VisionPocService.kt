@@ -11,8 +11,11 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.RectF
 import android.graphics.drawable.Icon
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -25,9 +28,12 @@ import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.os.Process
+import android.provider.Settings
 import android.util.Log
 import android.view.Gravity
+import android.view.View
 import android.view.WindowManager
+import android.widget.LinearLayout
 import android.widget.TextView
 
 class VisionPocService : Service() {
@@ -36,19 +42,35 @@ class VisionPocService : Service() {
         private const val TAG = "M2POC"
         private const val LOOP_INTERVAL_MS = 330L // ~3.0 FPS (idêntico ao LOOP_DELAY=0.35s do PC)
         private const val TARGET_CAPTURE_MAX_DIM = 640 // Escala direto no VirtualDisplay p/ evitar downscale em CPU
+        private const val CROSSHAIR_SIZE_PX = 96
     }
 
     private var projection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
     private var detector: Yolo11TfliteDetector? = null
+    private var automation: AutomationController? = null
 
     private var workerThread: HandlerThread? = null
     private var workerHandler: Handler? = null
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var windowManager: WindowManager? = null
-    private var hudView: TextView? = null
+    private var hudContainer: LinearLayout? = null
+    private var visionTextView: TextView? = null
+    private var autoTextView: TextView? = null
+    private var modeBtnView: TextView? = null
+    private var thrBtnView: TextView? = null
+    private var stabBtnView: TextView? = null
+    private var durBtnView: TextView? = null
+    private var a11yBtnView: TextView? = null
+
+    private var crosshairView: CrosshairMarkerView? = null
+    private var crosshairParams: WindowManager.LayoutParams? = null
+
+    @Volatile
+    private var hudBoundsOnScreen = RectF()
+
     private var frameBitmap: Bitmap? = null
 
     private var curRealW = 0
@@ -89,14 +111,23 @@ class VisionPocService : Service() {
             return START_NOT_STICKY
         }
 
+        automation = AutomationController(callbackHandler = mainHandler)
+        PocAccessibilityService.emergencyStopListener = {
+            mainHandler.post {
+                automation?.forceOff("VOLUME_DOWN_EMERGENCY")
+                refreshControlBarUi()
+                crosshairView?.visibility = View.GONE
+            }
+        }
+
         setupOverlayHud()
+        setupCrosshairOverlay()
         startCapturePipeline(resultCode, resultData)
         return START_NOT_STICKY
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        // Se o celular rotacionar (Retrato <-> Paisagem), realinha VirtualDisplay e ImageReader
         workerHandler?.post { syncDisplayGeometryIfNeeded() }
     }
 
@@ -121,7 +152,7 @@ class VisionPocService : Service() {
 
         val notif = Notification.Builder(this, chId)
             .setContentTitle("M2 Edge 50 Pro — POC Fase 1")
-            .setContentText("Capturando a ~3 FPS (toque em PARAR para sair)")
+            .setContentText("Visão ativa (AUTO inicia OFF; Volume - desliga LIVE)")
             .setSmallIcon(android.R.drawable.ic_menu_view)
             .addAction(stopAction)
             .build()
@@ -129,17 +160,98 @@ class VisionPocService : Service() {
         startForeground(1, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
     }
 
-    private fun setupOverlayHud() {
-        if (hudView != null) return
-        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
-        hudView = TextView(this).apply {
-            text = "M2 POC: inicializando modelo YOLO11n..."
-            textSize = 11f
-            setTextColor(Color.GREEN)
-            setBackgroundColor(0xD9000000.toInt())
-            setPadding(20, 10, 20, 10)
-            setOnClickListener { stopSelf() }
+    private fun makePillButton(label: String, bgColor: Int, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = label
+            textSize = 10.5f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(bgColor)
+            setPadding(16, 8, 16, 8)
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = 10
+            }
+            layoutParams = lp
+            setOnClickListener { onClick() }
         }
+    }
+
+    private fun setupOverlayHud() {
+        if (hudContainer != null) return
+        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+
+        visionTextView = TextView(this).apply {
+            text = "M2 POC: inicializando modelo YOLO11n..."
+            textSize = 10.5f
+            setTextColor(Color.GREEN)
+        }
+
+        autoTextView = TextView(this).apply {
+            text = "AUTO:OFF (desligado por padrão)"
+            textSize = 10.5f
+            setTextColor(Color.LTGRAY)
+            setPadding(0, 3, 0, 6)
+        }
+
+        modeBtnView = makePillButton("AUTO:OFF", 0xFF374151.toInt()) {
+            automation?.cycleMode()
+            refreshControlBarUi()
+            if (automation?.mode == AutoMode.OFF) {
+                crosshairView?.visibility = View.GONE
+            }
+        }
+
+        thrBtnView = makePillButton("Thr:0.45", 0xFF1E3A8A.toInt()) {
+            automation?.cycleConfThreshold()
+            refreshControlBarUi()
+        }
+
+        stabBtnView = makePillButton("Stab:2x", 0xFF1E3A8A.toInt()) {
+            automation?.toggleStabilityRequirement()
+            refreshControlBarUi()
+        }
+
+        durBtnView = makePillButton("Tap:100ms", 0xFF1E3A8A.toInt()) {
+            automation?.toggleTapDuration()
+            refreshControlBarUi()
+        }
+
+        a11yBtnView = makePillButton("A11Y:OFF", 0xFF7C2D12.toInt()) {
+            val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+        }
+
+        val closeBtn = makePillButton("✕ Sair", 0xFF7F1D1D.toInt()) {
+            stopSelf()
+        }
+
+        val controlsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(modeBtnView)
+            addView(thrBtnView)
+            addView(stabBtnView)
+            addView(durBtnView)
+            addView(a11yBtnView)
+            addView(closeBtn)
+        }
+
+        hudContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(0xD9000000.toInt())
+            setPadding(18, 10, 18, 10)
+            addView(visionTextView)
+            addView(autoTextView)
+            addView(controlsRow)
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                updateHudBoundsOnUiThread()
+            }
+        }
+
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -148,10 +260,133 @@ class VisionPocService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = 32
-            y = 24
+            x = 28
+            y = 20
         }
-        windowManager?.addView(hudView, params)
+        windowManager?.addView(hudContainer, params)
+        refreshControlBarUi()
+    }
+
+    private fun setupCrosshairOverlay() {
+        if (crosshairView != null) return
+        crosshairView = CrosshairMarkerView(this).apply {
+            visibility = View.GONE
+        }
+        crosshairParams = WindowManager.LayoutParams(
+            CROSSHAIR_SIZE_PX,
+            CROSSHAIR_SIZE_PX,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = 0
+            y = 0
+        }
+        windowManager?.addView(crosshairView, crosshairParams)
+    }
+
+    private fun updateHudBoundsOnUiThread() {
+        val view = hudContainer ?: return
+        if (view.width <= 0 || view.height <= 0) return
+        val loc = IntArray(2)
+        view.getLocationOnScreen(loc)
+        hudBoundsOnScreen = RectF(
+            loc[0].toFloat(),
+            loc[1].toFloat(),
+            (loc[0] + view.width).toFloat(),
+            (loc[1] + view.height).toFloat()
+        )
+    }
+
+    private fun refreshControlBarUi(lastDecision: AutoDecision? = null) {
+        val auto = automation ?: return
+        val mode = auto.mode
+        val a11yOn = PocAccessibilityService.isActive()
+
+        modeBtnView?.text = "AUTO:${mode.shortLabel}"
+        modeBtnView?.setBackgroundColor(
+            when (mode) {
+                AutoMode.OFF -> 0xFF374151.toInt()
+                AutoMode.DRY_RUN -> 0xFF0E7490.toInt()
+                AutoMode.LIVE_SINGLE_TAP -> if (a11yOn) 0xFF15803D.toInt() else 0xFFB91C1C.toInt()
+            }
+        )
+
+        thrBtnView?.text = "Thr:${"%.2f".format(auto.confThreshold)}"
+        stabBtnView?.text = "Stab:${auto.requiredStabilityHits}x"
+        durBtnView?.text = if (auto.tapDurationMs >= 1000L) "Hold:${auto.tapDurationMs}ms" else "Tap:${auto.tapDurationMs}ms"
+
+        a11yBtnView?.text = if (a11yOn) "A11Y:ON" else "A11Y:OFF"
+        a11yBtnView?.setBackgroundColor(if (a11yOn) 0xFF166534.toInt() else 0xFF9A3412.toInt())
+
+        val decision = lastDecision
+        when {
+            mode == AutoMode.OFF -> {
+                autoTextView?.setTextColor(Color.LTGRAY)
+                autoTextView?.text = "AUTO:OFF | taps:${auto.tapCount} | last:${auto.lastTapSummary}"
+            }
+            mode == AutoMode.LIVE_SINGLE_TAP && !a11yOn -> {
+                autoTextView?.setTextColor(Color.rgb(255, 100, 100))
+                autoTextView?.text = "⚠️ AUTO:LIVE BLOQUEADO — Serviço de Acessibilidade INATIVO! Toque em [A11Y:OFF]"
+            }
+            decision != null -> {
+                val color = when (decision.crosshairState) {
+                    CrosshairState.TAPPING_LIVE -> Color.rgb(74, 222, 128)
+                    CrosshairState.LOCKED_DRY -> Color.CYAN
+                    CrosshairState.BLOCKED_NO_A11Y -> Color.rgb(255, 100, 100)
+                    CrosshairState.PENDING_LOCK -> Color.YELLOW
+                    CrosshairState.HIDDEN -> Color.LTGRAY
+                }
+                autoTextView?.setTextColor(color)
+                val coordStr = if (decision.targetX >= 0f) {
+                    "(${decision.targetX.toInt()},${decision.targetY.toInt()}) c=${"%.2f".format(decision.targetConf)}"
+                } else "sem-alvo"
+                autoTextView?.text = "AUTO:${mode.shortLabel} [${decision.action}:${decision.reason}] " +
+                    "alvo:$coordStr | taps:${decision.tapCount} | last:${decision.lastTapSummary}"
+            }
+            else -> {
+                autoTextView?.setTextColor(Color.CYAN)
+                autoTextView?.text = "AUTO:${mode.shortLabel} aguardando próximo ciclo... | taps:${auto.tapCount}"
+            }
+        }
+        updateHudBoundsOnUiThread()
+    }
+
+    private fun updateCrosshairOnUiThread(decision: AutoDecision) {
+        val view = crosshairView ?: return
+        val lp = crosshairParams ?: return
+
+        if (decision.crosshairState == CrosshairState.HIDDEN || decision.targetX < 0f || decision.targetY < 0f) {
+            if (view.visibility != View.GONE) {
+                view.visibility = View.GONE
+            }
+            return
+        }
+
+        val strokeColor = when (decision.crosshairState) {
+            CrosshairState.LOCKED_DRY -> Color.CYAN
+            CrosshairState.TAPPING_LIVE -> Color.rgb(255, 140, 0)
+            CrosshairState.BLOCKED_NO_A11Y -> Color.RED
+            CrosshairState.PENDING_LOCK -> Color.YELLOW
+            CrosshairState.HIDDEN -> Color.TRANSPARENT
+        }
+        view.setMarkerColor(strokeColor)
+
+        val half = CROSSHAIR_SIZE_PX / 2
+        val newX = (decision.targetX.toInt() - half)
+        val newY = (decision.targetY.toInt() - half)
+        if (lp.x != newX || lp.y != newY) {
+            lp.x = newX
+            lp.y = newY
+            runCatching { windowManager?.updateViewLayout(view, lp) }
+        }
+        if (view.visibility != View.VISIBLE) {
+            view.visibility = View.VISIBLE
+        }
     }
 
     private fun readPhysicalScreenSize(): Pair<Int, Int> {
@@ -162,7 +397,6 @@ class VisionPocService : Service() {
     private fun computeCaptureSize(realW: Int, realH: Int): Pair<Int, Int> {
         val maxSide = maxOf(realW, realH).coerceAtLeast(1)
         val scale = (TARGET_CAPTURE_MAX_DIM.toFloat() / maxSide).coerceAtMost(1.0f)
-        // Dimensões pares p/ alinhamento ideal do SurfaceFlinger/Adreno (ex.: 2712x1220 -> 640x288)
         val capW = (((realW * scale).toInt() + 1) and -2).coerceAtLeast(160)
         val capH = (((realH * scale).toInt() + 1) and -2).coerceAtLeast(160)
         return capW to capH
@@ -206,8 +440,8 @@ class VisionPocService : Service() {
             } catch (t: Throwable) {
                 Log.e(TAG, "Falha fatal ao carregar modelo TFLite", t)
                 mainHandler.post {
-                    hudView?.setTextColor(Color.RED)
-                    hudView?.text = "ERRO TFLite: ${t.javaClass.simpleName}: ${t.message}"
+                    visionTextView?.setTextColor(Color.RED)
+                    visionTextView?.text = "ERRO TFLite: ${t.javaClass.simpleName}: ${t.message}"
                 }
             }
         }
@@ -225,7 +459,6 @@ class VisionPocService : Service() {
         val oldReader = imageReader
         val newReader = ImageReader.newInstance(newCapW, newCapH, PixelFormat.RGBA_8888, 2)
 
-        // Android 14+: redimensiona o mesmo VirtualDisplay sem recriar a sessão MediaProjection
         virtualDisplay?.resize(newCapW, newCapH, newDpi)
         virtualDisplay?.surface = newReader.surface
         oldReader?.close()
@@ -257,12 +490,21 @@ class VisionPocService : Service() {
                 plane.buffer.rewind()
                 frameBitmap!!.copyPixelsFromBuffer(plane.buffer)
 
+                val activeThr = automation?.confThreshold ?: 0.45f
                 val res = detector!!.detect(
                     rawBufferBitmap = frameBitmap!!,
                     validSrcW = imgW,
                     validSrcH = imgH,
                     realScreenW = curRealW,
-                    realScreenH = curRealH
+                    realScreenH = curRealH,
+                    confThreshold = activeThr
+                )
+
+                val decision = automation!!.evaluate(
+                    res = res,
+                    screenW = curRealW,
+                    screenH = curRealH,
+                    overlayBoundsOnScreen = hudBoundsOnScreen
                 )
 
                 val (color, msg) = when {
@@ -281,8 +523,10 @@ class VisionPocService : Service() {
                 }
 
                 mainHandler.post {
-                    hudView?.setTextColor(color)
-                    hudView?.text = msg
+                    visionTextView?.setTextColor(color)
+                    visionTextView?.text = msg
+                    refreshControlBarUi(decision)
+                    updateCrosshairOnUiThread(decision)
                 }
             } catch (t: Throwable) {
                 Log.e(TAG, "Erro no loopTick", t)
@@ -295,6 +539,8 @@ class VisionPocService : Service() {
 
     override fun onDestroy() {
         running = false
+        PocAccessibilityService.emergencyStopListener = null
+        automation?.forceOff("SERVICE_DESTROY")
         workerHandler?.removeCallbacksAndMessages(null)
         runCatching { projection?.unregisterCallback(projectionCallback) }
         runCatching { virtualDisplay?.release() }
@@ -304,10 +550,46 @@ class VisionPocService : Service() {
         detector?.close()
         frameBitmap?.recycle()
         frameBitmap = null
-        hudView?.let { runCatching { windowManager?.removeView(it) } }
-        hudView = null
+        crosshairView?.let { runCatching { windowManager?.removeView(it) } }
+        crosshairView = null
+        hudContainer?.let { runCatching { windowManager?.removeView(it) } }
+        hudContainer = null
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    /**
+     * Mira vazada (centro transparente + FLAG_NOT_TOUCHABLE):
+     *  - Permite auditar exatamente o pixel (x, y) em DRY_RUN e LIVE_SINGLE_TAP.
+     *  - Não bloqueia cliques reais nem gestos do AccessibilityService.
+     *  - Não tampa o miolo da pedra para o próximo frame do YOLO.
+     */
+    private class CrosshairMarkerView(context: Context) : View(context) {
+        private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 3.5f
+            color = Color.CYAN
+        }
+
+        fun setMarkerColor(color: Int) {
+            if (ringPaint.color != color) {
+                ringPaint.color = color
+                invalidate()
+            }
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val cx = width * 0.5f
+            val cy = height * 0.5f
+            val r = minOf(cx, cy) - 10f
+            canvas.drawCircle(cx, cy, r, ringPaint)
+            // 4 traços externos sem cobrir o pixel central da pedra
+            canvas.drawLine(cx - r - 8f, cy, cx - r + 6f, cy, ringPaint)
+            canvas.drawLine(cx + r - 6f, cy, cx + r + 8f, cy, ringPaint)
+            canvas.drawLine(cx, cy - r - 8f, cx, cy - r + 6f, ringPaint)
+            canvas.drawLine(cx, cy + r - 6f, cx, cy + r + 8f, ringPaint)
+        }
+    }
 }

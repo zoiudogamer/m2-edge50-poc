@@ -61,7 +61,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
 
         val title = TextView(this).apply {
-            text = "Metin2 Vision POC — Fase 1 (Sem Toques)"
+            text = "Metin2 Vision POC — Fase 1 (Visão + Automação de Teste)"
             textSize = 18f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
@@ -70,22 +70,31 @@ class MainActivity : AppCompatActivity() {
         val instructions = TextView(this).apply {
             text = "IMPORTANTE (Motorola Edge 50 Pro — Android 14/15):\n" +
                 "1. No popup de transmissão, mude de 'Um único app' para 'TELA INTEIRA'.\n" +
-                "2. Abra o jogo em paisagem e observe o HUD verde no canto superior esquerdo.\n" +
-                "3. Para encerrar a qualquer momento, toque em cima da pílula do HUD ou em PARAR na notificação."
-            textSize = 13f
+                "2. A automação inicia sempre em AUTO:OFF. Use os botões do overlay p/ alternar OFF -> DRY -> LIVE.\n" +
+                "3. Para usar LIVE_SINGLE_TAP, ative 'M2 Edge50 POC AutoTap' em Acessibilidade " +
+                "(se aparecer cinza no Android 14/15: Config -> Apps -> M2 Edge50 POC -> ⋮ -> Permitir configurações restritas).\n" +
+                "4. Emergência: botão físico VOLUME - volta imediatamente para AUTO:OFF."
+            textSize = 12.5f
             setTextColor(Color.LTGRAY)
-            setPadding(0, 16, 0, 20)
+            setPadding(0, 14, 0, 16)
         }
 
         statusLabel = TextView(this).apply {
-            text = "Pronto para iniciar."
+            text = buildA11yStatusText()
             textSize = 13f
             setTextColor(Color.CYAN)
-            setPadding(0, 0, 0, 20)
+            setPadding(0, 0, 0, 16)
+        }
+
+        val a11yBtn = Button(this).apply {
+            text = "ABRIR CONFIGURAÇÕES DE ACESSIBILIDADE (OPCIONAL P/ MODO LIVE)"
+            setOnClickListener {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            }
         }
 
         val startBtn = Button(this).apply {
-            text = "INICIAR CAPTURA + YOLO11n (FASE 1)"
+            text = "INICIAR CAPTURA + OVERLAY (AUTO INICIA OFF)"
             setOnClickListener { onStartClicked() }
         }
 
@@ -101,11 +110,12 @@ class MainActivity : AppCompatActivity() {
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setPadding(64, 36, 64, 36)
+            setPadding(64, 28, 64, 28)
             addView(title)
             addView(instructions)
             addView(statusLabel)
             addView(startBtn)
+            addView(a11yBtn)
             addView(stopBtn)
         }
 
@@ -149,6 +159,22 @@ class MainActivity : AppCompatActivity() {
             return
         }
         requestMediaProjection()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::statusLabel.isInitialized) {
+            statusLabel.setTextColor(if (PocAccessibilityService.isActive()) Color.GREEN else Color.CYAN)
+            statusLabel.text = buildA11yStatusText()
+        }
+    }
+
+    private fun buildA11yStatusText(): String {
+        return if (PocAccessibilityService.isActive()) {
+            "Pronto. Acessibilidade ATIVA (modos OFF / DRY / LIVE disponíveis)."
+        } else {
+            "Pronto. Acessibilidade INATIVA (OFF e DRY_RUN funcionam; ative p/ usar LIVE_SINGLE_TAP)."
+        }
     }
 
     private fun requestMediaProjection() {
