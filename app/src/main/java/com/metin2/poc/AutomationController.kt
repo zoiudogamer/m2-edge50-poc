@@ -23,7 +23,7 @@ enum class CrosshairState {
 
 data class AutoDecision(
     val mode: AutoMode,
-    val action: String, // "OFF" | "SKIP" | "TAP"
+    val action: String, // "OFF" | "SKIP" | "TAP" | "CAMERA_SWIPE_L" | "CAMERA_SWIPE_R"
     val reason: String,
     val crosshairState: CrosshairState,
     val targetX: Float = -1f,
@@ -44,7 +44,21 @@ class AutomationController(
         private const val OVERLAY_PADDING_PX = 28f
         private const val STABILITY_RADIUS_PX = 140f
         private const val TOP_CONF_BAND_DELTA = 0.08f
+
+        // Parâmetros do giro automático de câmera (somente em LIVE + A11Y + sem gesto em voo)
+        private const val NO_TARGET_SWIPE_CYCLES = 3
+        private const val STUCK_RECOVERY_CYCLES = 4
+        private const val STUCK_RADIUS_PX = 140f
+        private const val CAMERA_SWIPE_DURATION_MS = 250L
+        private const val CAMERA_SWIPE_COOLDOWN_MS = 5000L
+        private const val SWIPE_CLEARANCE_HALF_H_PX = 24f
     }
+
+    private data class SwipeSegment(
+        val startX: Float,
+        val endX: Float,
+        val y: Float
+    )
 
     // DESLIGADO por padrão (requisito obrigatório de segurança)
     @Volatile
@@ -74,11 +88,21 @@ class AutomationController(
     private var lastCandidateY = -1f
     private var stabilityStreak = 0
 
+    // Estado interno do giro automático de câmera (NO_TARGET e STUCK_RECOVERY)
+    private var noTargetStreak = 0
+    private var stuckAnchorX = -1f
+    private var stuckAnchorY = -1f
+    private var stuckTargetAttempts = 0
+    private var nextCameraSwipeLeft = true
+
     @Volatile
     private var gestureInFlight = false
 
     @Volatile
     private var lastTapTimestampMs = 0L
+
+    @Volatile
+    private var lastCameraSwipeTimestampMs = 0L
 
     @Volatile
     var tapCount: Int = 0
@@ -109,6 +133,7 @@ class AutomationController(
     private fun setModeInternal(newMode: AutoMode, reason: String) {
         mode = newMode
         resetStability()
+        resetCameraTracking()
         Log.i(
             TAG,
             "[AUTO] mode=${newMode.name} action=MODE_CHANGE reason=$reason " +
@@ -146,6 +171,17 @@ class AutomationController(
         stabilityStreak = 0
     }
 
+    private fun resetStuckTracking() {
+        stuckAnchorX = -1f
+        stuckAnchorY = -1f
+        stuckTargetAttempts = 0
+    }
+
+    private fun resetCameraTracking() {
+        noTargetStreak = 0
+        resetStuckTracking()
+    }
+
     @Synchronized
     fun evaluate(
         res: PocResult,
@@ -158,6 +194,7 @@ class AutomationController(
         val a11yActive = a11y != null
 
         if (currentMode == AutoMode.OFF) {
+            resetCameraTracking()
             return AutoDecision(
                 mode = AutoMode.OFF,
                 action = "OFF",
@@ -167,6 +204,10 @@ class AutomationController(
                 lastTapSummary = lastTapSummary,
                 a11yActive = a11yActive
             )
+        }
+
+        if (currentMode != AutoMode.LIVE_SINGLE_TAP || !a11yActive) {
+            resetCameraTracking()
         }
 
         // 1) Validação de integridade do frame
@@ -185,11 +226,29 @@ class AutomationController(
             )
         }
 
+        val safeOverlay = if (!overlayBoundsOnScreen.isEmpty) {
+            RectF(
+                overlayBoundsOnScreen.left - OVERLAY_PADDING_PX,
+                overlayBoundsOnScreen.top - OVERLAY_PADDING_PX,
+                overlayBoundsOnScreen.right + OVERLAY_PADDING_PX,
+                overlayBoundsOnScreen.bottom + OVERLAY_PADDING_PX
+            )
+        } else null
+
         // 2) Candidatos acima do limiar confThreshold (respeitando piso mínimo 0.05f)
         val thr = confThreshold.coerceAtLeast(MIN_DETECTION_FLOOR)
         val aboveThr = res.stones.filter { it.conf >= thr }
         if (aboveThr.isEmpty()) {
             resetStability()
+            onNoValidTargetReading(
+                currentMode = currentMode,
+                a11y = a11y,
+                screenW = screenW,
+                screenH = screenH,
+                safeOverlay = safeOverlay,
+                targetConf = res.maxRawConf
+            )?.let { return it }
+
             val reason = "NO_TARGET_GE_${"%.2f".format(thr)}"
             logDecision(currentMode, "SKIP", reason, res.maxRawConf, -1f, -1f)
             return AutoDecision(
@@ -205,15 +264,6 @@ class AutomationController(
         }
 
         // 3 & 4) Filtra candidatos contra OVERLAY_ZONE e EDGE_MARGIN (não descarta o frame se outro candidato for válido)
-        val safeOverlay = if (!overlayBoundsOnScreen.isEmpty) {
-            RectF(
-                overlayBoundsOnScreen.left - OVERLAY_PADDING_PX,
-                overlayBoundsOnScreen.top - OVERLAY_PADDING_PX,
-                overlayBoundsOnScreen.right + OVERLAY_PADDING_PX,
-                overlayBoundsOnScreen.bottom + OVERLAY_PADDING_PX
-            )
-        } else null
-
         val marginX = max(90f, screenW * 0.045f)
         val marginTop = max(72f, screenH * 0.065f)
         val marginBottom = max(80f, screenH * 0.075f)
@@ -245,6 +295,15 @@ class AutomationController(
         if (playableCandidates.isEmpty()) {
             resetStability()
             val rej = firstRejected!!
+            onNoValidTargetReading(
+                currentMode = currentMode,
+                a11y = a11y,
+                screenW = screenW,
+                screenH = screenH,
+                safeOverlay = safeOverlay,
+                targetConf = rej.conf
+            )?.let { return it }
+
             val rejReason = firstRejectReason ?: "EDGE_MARGIN"
             val chState = if (rejReason == "OVERLAY_ZONE") CrosshairState.HIDDEN else CrosshairState.PENDING_LOCK
             logDecision(currentMode, "SKIP", rejReason, rej.conf, rej.screenCenterX, rej.screenCenterY)
@@ -262,6 +321,9 @@ class AutomationController(
             )
         }
 
+        // Há pelo menos uma pedra válida jogável no frame atual
+        noTargetStreak = 0
+
         // Em thresholds muito baixos (0.10/0.05), prioriza a faixa de maior confiança e desempata pelo mais próximo do centro
         val maxPlayableConf = playableCandidates.maxOf { it.conf }
         val cand = playableCandidates.first { it.conf >= maxPlayableConf - TOP_CONF_BAND_DELTA }
@@ -269,6 +331,44 @@ class AutomationController(
         val x = cand.screenCenterX
         val y = cand.screenCenterY
         val conf = cand.conf
+
+        // Alívio imediato de ponto travado caso já tenhamos esgotado X tentativas seguidas na mesma região
+        if (currentMode == AutoMode.LIVE_SINGLE_TAP && a11y != null && !gestureInFlight) {
+            val nowPreCheck = SystemClock.elapsedRealtime()
+            val postTapCooldownDone = lastTapTimestampMs == 0L || (nowPreCheck - lastTapTimestampMs) >= cooldownMs
+            val isSameStuckRegion = stuckAnchorX >= 0f &&
+                hypot(x - stuckAnchorX, y - stuckAnchorY) <= STUCK_RADIUS_PX
+
+            if (postTapCooldownDone && isSameStuckRegion && stuckTargetAttempts >= STUCK_RECOVERY_CYCLES) {
+                resetStability()
+                tryDispatchCameraSwipe(
+                    currentMode = currentMode,
+                    a11y = a11y,
+                    screenW = screenW,
+                    screenH = screenH,
+                    safeOverlay = safeOverlay,
+                    triggerReason = "STUCK_RECOVERY",
+                    streakCount = stuckTargetAttempts,
+                    targetConf = conf
+                )?.let { return it }
+
+                val remSwipeMs = (CAMERA_SWIPE_COOLDOWN_MS - (nowPreCheck - lastCameraSwipeTimestampMs)).coerceAtLeast(0L)
+                val waitReason = if (remSwipeMs > 0L) "SWIPE_COOLDOWN_${remSwipeMs}MS" else "STUCK_SWIPE_BLOCKED"
+                logDecision(currentMode, "SKIP", waitReason, conf, x, y)
+                return AutoDecision(
+                    mode = currentMode,
+                    action = "SKIP",
+                    reason = waitReason,
+                    crosshairState = CrosshairState.PENDING_LOCK,
+                    targetX = x,
+                    targetY = y,
+                    targetConf = conf,
+                    tapCount = tapCount,
+                    lastTapSummary = lastTapSummary,
+                    a11yActive = true
+                )
+            }
+        }
 
         // 5) Trava de estabilidade espacial (quando Stab:1x, reqHits == 1 -> primeiro candidato válido já passa direto)
         if (lastCandidateX >= 0f && hypot(x - lastCandidateX, y - lastCandidateY) <= STABILITY_RADIUS_PX) {
@@ -406,6 +506,15 @@ class AutomationController(
             )
         }
 
+        // Contabiliza tentativa consecutiva na mesma região para detecção de ponto travado (STUCK_RECOVERY)
+        if (stuckAnchorX >= 0f && hypot(x - stuckAnchorX, y - stuckAnchorY) <= STUCK_RADIUS_PX) {
+            stuckTargetAttempts += 1
+        } else {
+            stuckAnchorX = x
+            stuckAnchorY = y
+            stuckTargetAttempts = 1
+        }
+
         tapCount += 1
         lastTapSummary = "#$tapCount(${x.toInt()},${y.toInt()})"
         val tapReason = "OK_${dur}MS_TAP#$tapCount"
@@ -423,6 +532,172 @@ class AutomationController(
             lastTapSummary = lastTapSummary,
             a11yActive = true
         )
+    }
+
+    private fun onNoValidTargetReading(
+        currentMode: AutoMode,
+        a11y: PocAccessibilityService?,
+        screenW: Int,
+        screenH: Int,
+        safeOverlay: RectF?,
+        targetConf: Float
+    ): AutoDecision? {
+        if (currentMode != AutoMode.LIVE_SINGLE_TAP || a11y == null || gestureInFlight) {
+            return null
+        }
+
+        noTargetStreak += 1
+        if (noTargetStreak < NO_TARGET_SWIPE_CYCLES) {
+            return null
+        }
+
+        resetStuckTracking()
+
+        val now = SystemClock.elapsedRealtime()
+        if (lastTapTimestampMs > 0L && (now - lastTapTimestampMs) < cooldownMs) {
+            return null
+        }
+
+        return tryDispatchCameraSwipe(
+            currentMode = currentMode,
+            a11y = a11y,
+            screenW = screenW,
+            screenH = screenH,
+            safeOverlay = safeOverlay,
+            triggerReason = "NO_TARGET",
+            streakCount = noTargetStreak,
+            targetConf = targetConf
+        )
+    }
+
+    private fun tryDispatchCameraSwipe(
+        currentMode: AutoMode,
+        a11y: PocAccessibilityService,
+        screenW: Int,
+        screenH: Int,
+        safeOverlay: RectF?,
+        triggerReason: String,
+        streakCount: Int,
+        targetConf: Float
+    ): AutoDecision? {
+        if (currentMode != AutoMode.LIVE_SINGLE_TAP || gestureInFlight) {
+            return null
+        }
+
+        val now = SystemClock.elapsedRealtime()
+        if (lastCameraSwipeTimestampMs > 0L && (now - lastCameraSwipeTimestampMs) < CAMERA_SWIPE_COOLDOWN_MS) {
+            return null
+        }
+
+        val swipeLeft = nextCameraSwipeLeft
+        val segment = computeSafeCameraSwipeSegment(
+            screenW = screenW,
+            screenH = screenH,
+            safeOverlay = safeOverlay,
+            swipeLeft = swipeLeft
+        ) ?: return null
+
+        val swipeAction = if (swipeLeft) "CAMERA_SWIPE_L" else "CAMERA_SWIPE_R"
+        gestureInFlight = true
+        lastCameraSwipeTimestampMs = now
+
+        val dispatched = a11y.dispatchSwipeGesture(
+            startX = segment.startX,
+            startY = segment.y,
+            endX = segment.endX,
+            endY = segment.y,
+            durationMs = CAMERA_SWIPE_DURATION_MS,
+            callbackHandler = callbackHandler
+        ) { completed ->
+            gestureInFlight = false
+            lastCameraSwipeTimestampMs = SystemClock.elapsedRealtime()
+            Log.i(
+                TAG,
+                "[AUTO] ${swipeAction}_${if (completed) "DONE" else "CANCELLED"} " +
+                    "reason=$triggerReason dur=${CAMERA_SWIPE_DURATION_MS}ms"
+            )
+        }
+
+        if (!dispatched) {
+            gestureInFlight = false
+            return null
+        }
+
+        nextCameraSwipeLeft = !swipeLeft
+        resetCameraTracking()
+        resetStability()
+
+        Log.i(
+            TAG,
+            "[AUTO] $swipeAction reason=$triggerReason mode=${currentMode.name} " +
+                "from=(${segment.startX.toInt()},${segment.y.toInt()}) " +
+                "to=(${segment.endX.toInt()},${segment.y.toInt()}) " +
+                "dur=${CAMERA_SWIPE_DURATION_MS}ms streak=$streakCount"
+        )
+
+        return AutoDecision(
+            mode = currentMode,
+            action = swipeAction,
+            reason = triggerReason,
+            crosshairState = CrosshairState.HIDDEN,
+            targetConf = targetConf,
+            tapCount = tapCount,
+            lastTapSummary = lastTapSummary,
+            a11yActive = true
+        )
+    }
+
+    /**
+     * Calcula um segmento horizontal curto na área central livre da tela, evitando:
+     *  - Analógico esquerdo (< 35% da largura)
+     *  - Coluna direita de skills/quests/minimapa (> 63% da largura)
+     *  - Barra superior de buffs/menus (< 31% da altura)
+     *  - Chat inferior e barra rápida (> 60% da altura)
+     *  - Bolinha M2 / painel HUD do overlay (safeOverlay)
+     */
+    private fun computeSafeCameraSwipeSegment(
+        screenW: Int,
+        screenH: Int,
+        safeOverlay: RectF?,
+        swipeLeft: Boolean
+    ): SwipeSegment? {
+        if (screenW < 320 || screenH < 320) return null
+
+        val corridorLeft = screenW * 0.35f
+        val corridorRight = screenW * 0.63f
+        val corridorWidth = corridorRight - corridorLeft
+        if (corridorWidth < 120f) return null
+
+        val halfSpan = (screenW * 0.085f).coerceIn(70f, corridorWidth * 0.46f)
+        val minCenterX = corridorLeft + halfSpan
+        val maxCenterX = corridorRight - halfSpan
+        val midCenterX = (minCenterX + maxCenterX) * 0.5f
+
+        val candidateCentersX = floatArrayOf(midCenterX, maxCenterX, minCenterX)
+        val candidateFractionsY = floatArrayOf(0.44f, 0.52f, 0.36f, 0.58f, 0.32f)
+
+        for (cx in candidateCentersX) {
+            val leftX = cx - halfSpan
+            val rightX = cx + halfSpan
+            for (fy in candidateFractionsY) {
+                val y = screenH * fy
+                if (safeOverlay != null) {
+                    val pathBounds = RectF(
+                        leftX,
+                        y - SWIPE_CLEARANCE_HALF_H_PX,
+                        rightX,
+                        y + SWIPE_CLEARANCE_HALF_H_PX
+                    )
+                    if (RectF.intersects(safeOverlay, pathBounds)) {
+                        continue
+                    }
+                }
+                val startX = if (swipeLeft) rightX else leftX
+                val endX = if (swipeLeft) leftX else rightX
+                return SwipeSegment(startX = startX, endX = endX, y = y)
+            }
+        }
+        return null
     }
 
     private fun logDecision(mode: AutoMode, action: String, reason: String, conf: Float, x: Float, y: Float) {

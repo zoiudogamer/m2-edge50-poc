@@ -77,6 +77,56 @@ class PocAccessibilityService : AccessibilityService() {
         }
     }
 
+    fun dispatchSwipeGesture(
+        startX: Float,
+        startY: Float,
+        endX: Float,
+        endY: Float,
+        durationMs: Long = 250L,
+        callbackHandler: Handler?,
+        onFinished: (completed: Boolean) -> Unit
+    ): Boolean {
+        val safeDuration = durationMs.coerceIn(80L, 1_000L)
+        val path = Path().apply {
+            moveTo(startX, startY)
+            lineTo(endX, endY)
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, safeDuration)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+
+        return try {
+            val accepted = dispatchGesture(
+                gesture,
+                object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        onFinished(true)
+                    }
+
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        onFinished(false)
+                    }
+                },
+                callbackHandler
+            )
+            if (!accepted) {
+                Log.w(
+                    TAG,
+                    "[A11Y] dispatchSwipeGesture retornou false para " +
+                        "(${startX.toInt()}, ${startY.toInt()}) -> (${endX.toInt()}, ${endY.toInt()})"
+                )
+            }
+            accepted
+        } catch (t: Throwable) {
+            Log.e(
+                TAG,
+                "[A11Y] Exceção ao disparar swipe " +
+                    "(${startX.toInt()}, ${startY.toInt()}) -> (${endX.toInt()}, ${endY.toInt()})",
+                t
+            )
+            false
+        }
+    }
+
     override fun onInterrupt() {
         Log.w(TAG, "[A11Y] PocAccessibilityService interrompido.")
     }
