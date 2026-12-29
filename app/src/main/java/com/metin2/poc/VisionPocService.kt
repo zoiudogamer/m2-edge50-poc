@@ -748,6 +748,11 @@ class VisionPocService : Service() {
         if (!running) return
         syncDisplayGeometryIfNeeded()
 
+        if (automation?.shouldSkipInferenceNow() == true) {
+            workerHandler?.postDelayed({ loopTick() }, LOOP_INTERVAL_MS)
+            return
+        }
+
         val image = imageReader?.acquireLatestImage()
         if (image != null) {
             try {

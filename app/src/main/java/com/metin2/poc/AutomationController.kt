@@ -50,14 +50,32 @@ class AutomationController(
         private const val STUCK_RECOVERY_CYCLES = 4
         private const val STUCK_RADIUS_PX = 140f
         private const val CAMERA_SWIPE_DURATION_MS = 250L
+        private const val CAMERA_SWIPE_ESCALATED_DURATION_MS = 350L
         private const val CAMERA_SWIPE_COOLDOWN_MS = 5000L
+        private const val CAMERA_SETTLE_AFTER_SWIPE_MS = 600L
         private const val SWIPE_CLEARANCE_HALF_H_PX = 24f
+
+        // Quarentena temporária (blacklist com TTL) para regiões travadas
+        private const val QUARANTINE_RADIUS_PX = 140f
+        private const val QUARANTINE_TTL_MS = 30_000L
+        private const val QUARANTINE_MERGE_DIST_PX = 48f
+        private const val MAX_QUARANTINE_ZONES = 16
+
+        // Timeout defensivo caso o Android interrompa um callback de gesto
+        private const val MAX_GESTURE_IN_FLIGHT_SAFETY_MS = 12_000L
     }
 
     private data class SwipeSegment(
         val startX: Float,
         val endX: Float,
         val y: Float
+    )
+
+    private data class QuarantineZone(
+        val x: Float,
+        val y: Float,
+        val radiusPx: Float = QUARANTINE_RADIUS_PX,
+        val expiresAtMs: Long
     )
 
     // DESLIGADO por padrão (requisito obrigatório de segurança)
@@ -88,15 +106,20 @@ class AutomationController(
     private var lastCandidateY = -1f
     private var stabilityStreak = 0
 
-    // Estado interno do giro automático de câmera (NO_TARGET e STUCK_RECOVERY)
+    // Estado interno do giro automático de câmera (NO_TARGET e STUCK_RECOVERY) e quarentena
     private var noTargetStreak = 0
     private var stuckAnchorX = -1f
     private var stuckAnchorY = -1f
     private var stuckTargetAttempts = 0
+    private var consecutiveStuckRecoveries = 0
     private var nextCameraSwipeLeft = true
+    private val quarantineZones = ArrayDeque<QuarantineZone>()
 
     @Volatile
     private var gestureInFlight = false
+
+    @Volatile
+    private var gestureStartedAtMs = 0L
 
     @Volatile
     private var lastTapTimestampMs = 0L
@@ -105,12 +128,36 @@ class AutomationController(
     private var lastCameraSwipeTimestampMs = 0L
 
     @Volatile
+    private var cameraSettleUntilMs = 0L
+
+    @Volatile
     var tapCount: Int = 0
         private set
 
     @Volatile
     var lastTapSummary: String = "--"
         private set
+
+    /**
+     * Indica ao loop de visão se a inferência pesada deve ser pulada no momento:
+     *  - Enquanto houver gesto em execução (tap longo ou swipe de câmera), ou
+     *  - Durante a janela curta (~600ms) após CAMERA_SWIPE para a câmera assentar.
+     */
+    fun shouldSkipInferenceNow(): Boolean {
+        if (mode != AutoMode.LIVE_SINGLE_TAP) return false
+        val now = SystemClock.elapsedRealtime()
+        if (gestureInFlight) {
+            val started = gestureStartedAtMs
+            if (started > 0L && (now - started) > MAX_GESTURE_IN_FLIGHT_SAFETY_MS) {
+                Log.w(TAG, "[AUTO] Timeout defensivo atingido; liberando gestureInFlight.")
+                gestureInFlight = false
+                gestureStartedAtMs = 0L
+            } else {
+                return true
+            }
+        }
+        return now < cameraSettleUntilMs
+    }
 
     @Synchronized
     fun cycleMode(): AutoMode {
@@ -134,6 +181,11 @@ class AutomationController(
         mode = newMode
         resetStability()
         resetCameraTracking()
+        consecutiveStuckRecoveries = 0
+        cameraSettleUntilMs = 0L
+        if (newMode == AutoMode.OFF) {
+            quarantineZones.clear()
+        }
         Log.i(
             TAG,
             "[AUTO] mode=${newMode.name} action=MODE_CHANGE reason=$reason " +
@@ -182,6 +234,52 @@ class AutomationController(
         resetStuckTracking()
     }
 
+    private fun purgeExpiredQuarantineZones(nowMs: Long) {
+        if (quarantineZones.isEmpty()) return
+        val it = quarantineZones.iterator()
+        while (it.hasNext()) {
+            if (it.next().expiresAtMs <= nowMs) {
+                it.remove()
+            }
+        }
+    }
+
+    private fun findActiveQuarantineZone(x: Float, y: Float, nowMs: Long): QuarantineZone? {
+        for (zone in quarantineZones) {
+            if (zone.expiresAtMs > nowMs && hypot(x - zone.x, y - zone.y) <= zone.radiusPx) {
+                return zone
+            }
+        }
+        return null
+    }
+
+    private fun addQuarantineZone(x: Float, y: Float, nowMs: Long) {
+        val expiresAt = nowMs + QUARANTINE_TTL_MS
+        val it = quarantineZones.iterator()
+        while (it.hasNext()) {
+            val existing = it.next()
+            if (hypot(x - existing.x, y - existing.y) <= QUARANTINE_MERGE_DIST_PX) {
+                it.remove()
+            }
+        }
+        while (quarantineZones.size >= MAX_QUARANTINE_ZONES) {
+            quarantineZones.removeFirst()
+        }
+        quarantineZones.addLast(
+            QuarantineZone(
+                x = x,
+                y = y,
+                radiusPx = QUARANTINE_RADIUS_PX,
+                expiresAtMs = expiresAt
+            )
+        )
+        Log.i(
+            TAG,
+            "[AUTO] QUARANTINE_ADD x=${x.toInt()} y=${y.toInt()} " +
+                "radius=${QUARANTINE_RADIUS_PX.toInt()} ttl=${QUARANTINE_TTL_MS}ms active=${quarantineZones.size}"
+        )
+    }
+
     @Synchronized
     fun evaluate(
         res: PocResult,
@@ -189,11 +287,17 @@ class AutomationController(
         screenH: Int,
         overlayBoundsOnScreen: RectF
     ): AutoDecision {
+        val evalNowMs = SystemClock.elapsedRealtime()
+        purgeExpiredQuarantineZones(evalNowMs)
+
         val currentMode = mode
         val a11y = PocAccessibilityService.instance
         val a11yActive = a11y != null
 
         if (currentMode == AutoMode.OFF) {
+            quarantineZones.clear()
+            consecutiveStuckRecoveries = 0
+            cameraSettleUntilMs = 0L
             resetCameraTracking()
             return AutoDecision(
                 mode = AutoMode.OFF,
@@ -207,6 +311,8 @@ class AutomationController(
         }
 
         if (currentMode != AutoMode.LIVE_SINGLE_TAP || !a11yActive) {
+            consecutiveStuckRecoveries = 0
+            cameraSettleUntilMs = 0L
             resetCameraTracking()
         }
 
@@ -263,7 +369,7 @@ class AutomationController(
             )
         }
 
-        // 3 & 4) Filtra candidatos contra OVERLAY_ZONE e EDGE_MARGIN (não descarta o frame se outro candidato for válido)
+        // 3 & 4) Filtra candidatos contra OVERLAY_ZONE, EDGE_MARGIN e QUARANTINE_ACTIVE
         val marginX = max(90f, screenW * 0.045f)
         val marginTop = max(72f, screenH * 0.065f)
         val marginBottom = max(80f, screenH * 0.075f)
@@ -289,6 +395,20 @@ class AutomationController(
                 }
                 continue
             }
+            val qZone = findActiveQuarantineZone(ix, iy, evalNowMs)
+            if (qZone != null) {
+                val remSec = ((qZone.expiresAtMs - evalNowMs).coerceAtLeast(0L) + 999L) / 1000L
+                Log.i(
+                    TAG,
+                    "[AUTO] QUARANTINE_ACTIVE x=${ix.toInt()} y=${iy.toInt()} " +
+                        "conf=${"%.2f".format(item.conf)} rem=${remSec}s"
+                )
+                if (firstRejected == null) {
+                    firstRejected = item
+                    firstRejectReason = "QUARANTINE_ACTIVE"
+                }
+                continue
+            }
             playableCandidates.add(item)
         }
 
@@ -305,7 +425,11 @@ class AutomationController(
             )?.let { return it }
 
             val rejReason = firstRejectReason ?: "EDGE_MARGIN"
-            val chState = if (rejReason == "OVERLAY_ZONE") CrosshairState.HIDDEN else CrosshairState.PENDING_LOCK
+            val chState = if (rejReason == "OVERLAY_ZONE" || rejReason == "QUARANTINE_ACTIVE") {
+                CrosshairState.HIDDEN
+            } else {
+                CrosshairState.PENDING_LOCK
+            }
             logDecision(currentMode, "SKIP", rejReason, rej.conf, rej.screenCenterX, rej.screenCenterY)
             return AutoDecision(
                 mode = currentMode,
@@ -321,7 +445,7 @@ class AutomationController(
             )
         }
 
-        // Há pelo menos uma pedra válida jogável no frame atual
+        // Há pelo menos uma pedra válida fora da quarentena no frame atual
         noTargetStreak = 0
 
         // Em thresholds muito baixos (0.10/0.05), prioriza a faixa de maior confiança e desempata pelo mais próximo do centro
@@ -332,7 +456,7 @@ class AutomationController(
         val y = cand.screenCenterY
         val conf = cand.conf
 
-        // Alívio imediato de ponto travado caso já tenhamos esgotado X tentativas seguidas na mesma região
+        // Alívio imediato de ponto travado caso já tenhamos esgotado 4 tentativas seguidas no mesmo raio de 140px
         if (currentMode == AutoMode.LIVE_SINGLE_TAP && a11y != null && !gestureInFlight) {
             val nowPreCheck = SystemClock.elapsedRealtime()
             val postTapCooldownDone = lastTapTimestampMs == 0L || (nowPreCheck - lastTapTimestampMs) >= cooldownMs
@@ -341,16 +465,32 @@ class AutomationController(
 
             if (postTapCooldownDone && isSameStuckRegion && stuckTargetAttempts >= STUCK_RECOVERY_CYCLES) {
                 resetStability()
-                tryDispatchCameraSwipe(
-                    currentMode = currentMode,
-                    a11y = a11y,
-                    screenW = screenW,
-                    screenH = screenH,
-                    safeOverlay = safeOverlay,
-                    triggerReason = "STUCK_RECOVERY",
-                    streakCount = stuckTargetAttempts,
-                    targetConf = conf
-                )?.let { return it }
+                val swipeCooldownDone = lastCameraSwipeTimestampMs == 0L ||
+                    (nowPreCheck - lastCameraSwipeTimestampMs) >= CAMERA_SWIPE_COOLDOWN_MS
+
+                if (swipeCooldownDone) {
+                    val nextStuckSeq = consecutiveStuckRecoveries + 1
+                    val useEscalatedSwipe = nextStuckSeq >= 2
+
+                    // Coloca a região travada em quarentena por 30s antes de executar CAMERA_SWIPE_L/R
+                    addQuarantineZone(x = x, y = y, nowMs = nowPreCheck)
+                    consecutiveStuckRecoveries = nextStuckSeq
+
+                    tryDispatchCameraSwipe(
+                        currentMode = currentMode,
+                        a11y = a11y,
+                        screenW = screenW,
+                        screenH = screenH,
+                        safeOverlay = safeOverlay,
+                        triggerReason = "STUCK_RECOVERY",
+                        streakCount = stuckTargetAttempts,
+                        targetConf = conf,
+                        escalated = useEscalatedSwipe
+                    )?.let { return it }
+
+                    // Caso o swipe não possa ser despachado (ex.: overlay cobrindo o centro), a quarentena já isola o alvo
+                    resetCameraTracking()
+                }
 
                 val remSwipeMs = (CAMERA_SWIPE_COOLDOWN_MS - (nowPreCheck - lastCameraSwipeTimestampMs)).coerceAtLeast(0L)
                 val waitReason = if (remSwipeMs > 0L) "SWIPE_COOLDOWN_${remSwipeMs}MS" else "STUCK_SWIPE_BLOCKED"
@@ -359,7 +499,7 @@ class AutomationController(
                     mode = currentMode,
                     action = "SKIP",
                     reason = waitReason,
-                    crosshairState = CrosshairState.PENDING_LOCK,
+                    crosshairState = CrosshairState.HIDDEN,
                     targetX = x,
                     targetY = y,
                     targetConf = conf,
@@ -470,6 +610,7 @@ class AutomationController(
 
         // 8) Todas as travas aprovadas -> dispara 1 único toque
         val dur = tapDurationMs
+        gestureStartedAtMs = now
         gestureInFlight = true
         lastTapTimestampMs = now
         resetStability() // Exige nova confirmação visual após o cooldown
@@ -481,6 +622,7 @@ class AutomationController(
             callbackHandler = callbackHandler
         ) { completed ->
             gestureInFlight = false
+            gestureStartedAtMs = 0L
             lastTapTimestampMs = SystemClock.elapsedRealtime()
             Log.i(
                 TAG,
@@ -491,6 +633,7 @@ class AutomationController(
 
         if (!dispatched) {
             gestureInFlight = false
+            gestureStartedAtMs = 0L
             logDecision(currentMode, "SKIP", "DISPATCH_REJECTED", conf, x, y)
             return AutoDecision(
                 mode = currentMode,
@@ -510,6 +653,13 @@ class AutomationController(
         if (stuckAnchorX >= 0f && hypot(x - stuckAnchorX, y - stuckAnchorY) <= STUCK_RADIUS_PX) {
             stuckTargetAttempts += 1
         } else {
+            if (stuckAnchorX >= 0f && stuckTargetAttempts in 1 until STUCK_RECOVERY_CYCLES) {
+                // Progrediu para outra região/alvo fora da quarentena sem travar -> volta swipe p/ 250ms
+                consecutiveStuckRecoveries = 0
+            } else if (consecutiveStuckRecoveries >= 2) {
+                // Já executou o swipe escalonado (350ms) e agora engajou um alvo novo fora da quarentena -> volta p/ 250ms
+                consecutiveStuckRecoveries = 0
+            }
             stuckAnchorX = x
             stuckAnchorY = y
             stuckTargetAttempts = 1
@@ -551,6 +701,10 @@ class AutomationController(
             return null
         }
 
+        if (stuckTargetAttempts in 1 until STUCK_RECOVERY_CYCLES) {
+            // Alvo anterior fora da quarentena foi destruído/limpo sem travar -> reseta escalonamento p/ 250ms
+            consecutiveStuckRecoveries = 0
+        }
         resetStuckTracking()
 
         val now = SystemClock.elapsedRealtime()
@@ -566,7 +720,8 @@ class AutomationController(
             safeOverlay = safeOverlay,
             triggerReason = "NO_TARGET",
             streakCount = noTargetStreak,
-            targetConf = targetConf
+            targetConf = targetConf,
+            escalated = consecutiveStuckRecoveries >= 2
         )
     }
 
@@ -578,7 +733,8 @@ class AutomationController(
         safeOverlay: RectF?,
         triggerReason: String,
         streakCount: Int,
-        targetConf: Float
+        targetConf: Float,
+        escalated: Boolean = false
     ): AutoDecision? {
         if (currentMode != AutoMode.LIVE_SINGLE_TAP || gestureInFlight) {
             return null
@@ -594,32 +750,41 @@ class AutomationController(
             screenW = screenW,
             screenH = screenH,
             safeOverlay = safeOverlay,
-            swipeLeft = swipeLeft
+            swipeLeft = swipeLeft,
+            escalated = escalated
         ) ?: return null
 
+        val swipeDurationMs = if (escalated) CAMERA_SWIPE_ESCALATED_DURATION_MS else CAMERA_SWIPE_DURATION_MS
         val swipeAction = if (swipeLeft) "CAMERA_SWIPE_L" else "CAMERA_SWIPE_R"
+        gestureStartedAtMs = now
         gestureInFlight = true
         lastCameraSwipeTimestampMs = now
+        cameraSettleUntilMs = now + swipeDurationMs + CAMERA_SETTLE_AFTER_SWIPE_MS
 
         val dispatched = a11y.dispatchSwipeGesture(
             startX = segment.startX,
             startY = segment.y,
             endX = segment.endX,
             endY = segment.y,
-            durationMs = CAMERA_SWIPE_DURATION_MS,
+            durationMs = swipeDurationMs,
             callbackHandler = callbackHandler
         ) { completed ->
+            val finishedAt = SystemClock.elapsedRealtime()
             gestureInFlight = false
-            lastCameraSwipeTimestampMs = SystemClock.elapsedRealtime()
+            gestureStartedAtMs = 0L
+            lastCameraSwipeTimestampMs = finishedAt
+            cameraSettleUntilMs = if (completed) finishedAt + CAMERA_SETTLE_AFTER_SWIPE_MS else 0L
             Log.i(
                 TAG,
                 "[AUTO] ${swipeAction}_${if (completed) "DONE" else "CANCELLED"} " +
-                    "reason=$triggerReason dur=${CAMERA_SWIPE_DURATION_MS}ms"
+                    "reason=$triggerReason dur=${swipeDurationMs}ms settle=${CAMERA_SETTLE_AFTER_SWIPE_MS}ms"
             )
         }
 
         if (!dispatched) {
             gestureInFlight = false
+            gestureStartedAtMs = 0L
+            cameraSettleUntilMs = 0L
             return null
         }
 
@@ -632,7 +797,7 @@ class AutomationController(
             "[AUTO] $swipeAction reason=$triggerReason mode=${currentMode.name} " +
                 "from=(${segment.startX.toInt()},${segment.y.toInt()}) " +
                 "to=(${segment.endX.toInt()},${segment.y.toInt()}) " +
-                "dur=${CAMERA_SWIPE_DURATION_MS}ms streak=$streakCount"
+                "dur=${swipeDurationMs}ms streak=$streakCount escalated=$escalated"
         )
 
         return AutoDecision(
@@ -659,7 +824,8 @@ class AutomationController(
         screenW: Int,
         screenH: Int,
         safeOverlay: RectF?,
-        swipeLeft: Boolean
+        swipeLeft: Boolean,
+        escalated: Boolean = false
     ): SwipeSegment? {
         if (screenW < 320 || screenH < 320) return null
 
@@ -668,7 +834,9 @@ class AutomationController(
         val corridorWidth = corridorRight - corridorLeft
         if (corridorWidth < 120f) return null
 
-        val halfSpan = (screenW * 0.085f).coerceIn(70f, corridorWidth * 0.46f)
+        val spanFraction = if (escalated) 0.12f else 0.085f
+        val maxCorridorRatio = if (escalated) 0.48f else 0.46f
+        val halfSpan = (screenW * spanFraction).coerceIn(70f, corridorWidth * maxCorridorRatio)
         val minCenterX = corridorLeft + halfSpan
         val maxCenterX = corridorRight - halfSpan
         val midCenterX = (minCenterX + maxCenterX) * 0.5f
