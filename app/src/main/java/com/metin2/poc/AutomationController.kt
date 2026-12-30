@@ -7,8 +7,10 @@ import android.os.Handler
 import android.os.SystemClock
 import android.util.Log
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sin
 
 enum class AutoMode(val shortLabel: String) {
     OFF("OFF"),
@@ -48,6 +50,8 @@ enum class ReviveStep {
 enum class SwarmHoldState {
     IDLE,
     HOLDING,
+    PROBING_TARGET,
+    WAIT_PROBE_ARROW,
     RELEASING
 }
 
@@ -218,6 +222,7 @@ class AutomationController(
         private const val SWORD_HOLD_CHUNK_MS = 550L
         private const val SWARM_HOLD_MAX_MS = 8_000L
         private const val SWARM_HOLD_REENTRY_COOLDOWN_MS = 4_000L
+        private const val SWARM_TARGET_PROBE_INTERVAL_MS = 1_000L
         private const val POST_HOLD_RELEASE_SETTLE_MS = 280L
 
         private const val WAIT_ARROW_APPEAR_TIMEOUT_MS = 1500L
@@ -246,6 +251,14 @@ class AutomationController(
         private const val CAMERA_SWIPE_COOLDOWN_MS = 2000L
         private const val CAMERA_SETTLE_AFTER_SWIPE_MS = 600L
         private const val SWIPE_CLEARANCE_HALF_H_PX = 24f
+        private const val ROAM_STICK_AFTER_ATTEMPTS = 5
+        private const val ROAM_STICK_AFTER_MS = 5_000L
+        private const val ROAM_STICK_DURATION_MS = 500L
+        private const val ROAM_STICK_SETTLE_MS = 700L
+        private const val ROAM_STICK_REENTRY_COOLDOWN_MS = 3_000L
+        private const val ROAM_STICK_CENTER_X_FRAC = 0.135f
+        private const val ROAM_STICK_CENTER_Y_FRAC = 0.790f
+        private val ROAM_STICK_ANGLES_DEGREES = intArrayOf(0, 55, 125, 180, 235, 305)
 
         // Timeout defensivo caso o Android interrompa um callback de gesto
         private const val MAX_GESTURE_IN_FLIGHT_SAFETY_MS = 5_000L
@@ -570,6 +583,14 @@ class AutomationController(
         val y: Float
     )
 
+    private data class RoamStickSegment(
+        val startX: Float,
+        val startY: Float,
+        val endX: Float,
+        val endY: Float,
+        val angleDegrees: Int
+    )
+
     // DESLIGADO por padrão (requisito obrigatório de segurança)
     @Volatile
     var mode: AutoMode = AutoMode.OFF
@@ -609,6 +630,7 @@ class AutomationController(
     private var swarmHoldState: SwarmHoldState = SwarmHoldState.IDLE
     private var swarmEnterStreak: Int = 0
     private var swarmExitClearStreak: Int = 0
+    private var swarmNextTargetProbeAtMs: Long = 0L
 
     @Volatile
     private var swordHoldInFlight: Boolean = false
@@ -636,10 +658,16 @@ class AutomationController(
     private var waitArrowGoneStartedAtMs: Long = 0L
     private var arrowGoneStreak: Int = 0
     private var arrowAppearFailures: Int = 0
+    private var noTargetAttempts: Int = 0
+    private var noTargetStartedAtMs: Long = 0L
+    private var noTargetCameraSwipeAttempted: Boolean = false
     private var nextCameraSwipeLeft: Boolean = true
 
     @Volatile
     private var gestureInFlight = false
+
+    @Volatile
+    private var roamStickInFlight = false
 
     @Volatile
     private var gestureStartedAtMs = 0L
@@ -649,6 +677,11 @@ class AutomationController(
 
     @Volatile
     private var cameraSettleUntilMs = 0L
+
+    @Volatile
+    private var roamStickReentryAllowedAtMs = 0L
+
+    private var nextRoamStickAngleIndex = 0
 
     @Volatile
     var tapCount: Int = 0
@@ -708,11 +741,13 @@ class AutomationController(
         val prevMode = mode
         mode = newMode
         if (prevMode != newMode || prevMode == AutoMode.LIVE_SINGLE_TAP || newMode != AutoMode.LIVE_SINGLE_TAP) {
+            interruptRoamStickImmediate(reason)
             interruptSwordHoldImmediate(reason)
             resetReviveStateMachine(logAbort = prevMode == AutoMode.LIVE_SINGLE_TAP && reviveStep != ReviveStep.NONE, reason = reason)
             resetTargetStateMachine()
         }
         cameraSettleUntilMs = 0L
+        roamStickReentryAllowedAtMs = 0L
         if (prevMode != newMode || reason == "VOLUME_DOWN_EMERGENCY") {
             Log.i(
                 TAG,
@@ -728,6 +763,21 @@ class AutomationController(
         waitArrowGoneStartedAtMs = 0L
         arrowGoneStreak = 0
         arrowAppearFailures = 0
+        roamStickReentryAllowedAtMs = 0L
+        resetNoTargetTracking()
+    }
+
+    private fun resetNoTargetTracking() {
+        noTargetAttempts = 0
+        noTargetStartedAtMs = 0L
+        noTargetCameraSwipeAttempted = false
+    }
+
+    private fun interruptRoamStickImmediate(reason: String) {
+        if (roamStickInFlight) {
+            PocAccessibilityService.instance?.requestStopRoamStickGesture(reason)
+        }
+        resetNoTargetTracking()
     }
 
     private fun resetReviveStateMachine(logAbort: Boolean = false, reason: String = "RESET") {
@@ -746,6 +796,7 @@ class AutomationController(
         val wasActive = swarmHoldState != SwarmHoldState.IDLE || swordHoldInFlight || swordHoldKeepAlive
         swordHoldKeepAlive = false
         swordHoldStartedAtMs = 0L
+        swarmNextTargetProbeAtMs = 0L
         swarmEnterStreak = 0
         swarmExitClearStreak = 0
         PocAccessibilityService.instance?.requestStopContinuousHold(reason)
@@ -852,6 +903,7 @@ class AutomationController(
         val a11yActive = a11y != null
 
         if (currentMode == AutoMode.OFF) {
+            interruptRoamStickImmediate("MODE_OFF")
             interruptSwordHoldImmediate("MODE_OFF")
             resetReviveStateMachine()
             resetTargetStateMachine()
@@ -869,6 +921,7 @@ class AutomationController(
 
         // Modo DRY_RUN: pré-visualiza o ponto prioritário sem executar toques reais
         if (currentMode == AutoMode.DRY_RUN) {
+            interruptRoamStickImmediate("DRY_RUN")
             interruptSwordHoldImmediate("DRY_RUN")
             resetReviveStateMachine()
             resetTargetStateMachine()
@@ -923,6 +976,7 @@ class AutomationController(
 
         // Modo LIVE_SINGLE_TAP: exige Acessibilidade ativa
         if (a11y == null) {
+            interruptRoamStickImmediate("A11Y_INACTIVE")
             interruptSwordHoldImmediate("A11Y_INACTIVE")
             resetReviveStateMachine()
             resetTargetStateMachine()
@@ -944,6 +998,7 @@ class AutomationController(
 
         // Pontos calibrados para paisagem; se o aparelho sair p/ retrato, encerra hold e pausa toques
         if (screenW < screenH) {
+            interruptRoamStickImmediate("WAIT_LANDSCAPE")
             interruptSwordHoldImmediate("WAIT_LANDSCAPE")
             logTargetMode(targetState, roi, "action=SKIP reason=WAIT_LANDSCAPE")
             return AutoDecision(
@@ -963,6 +1018,7 @@ class AutomationController(
 
         // Se não estivermos aguardando tela de carregamento pós-revive e o frame estiver preto, apenas aguarda
         if (roi.isBlackFrame && reviveStep != ReviveStep.WAIT_RESPAWN_LOAD) {
+            interruptRoamStickImmediate("BLACK_FRAME")
             interruptSwordHoldImmediate("BLACK_FRAME")
             logTargetMode(targetState, roi, "action=SKIP reason=BLACK_FRAME")
             return AutoDecision(
@@ -979,6 +1035,8 @@ class AutomationController(
         // ==================== PRIORIDADE 1: MORTE / REVIVE ("Retornar aqui") ====================
         if (reviveStep == ReviveStep.NONE) {
             if (roi.retornarAquiVisible) {
+                interruptRoamStickImmediate("REVIVE_SEQ")
+                interruptSwordHoldImmediate("REVIVE_SEQ_DETECT")
                 reviveDetectStreak += 1
                 if (reviveDetectStreak >= REVIVE_DETECT_DEBOUNCE_READINGS) {
                     // Interrompe imediatamente ciclo normal e qualquer hold da espada
@@ -1051,6 +1109,9 @@ class AutomationController(
         }
 
         // ==================== PRIORIDADE 2: COMBATE EM AGLOMERADO (HOLD NA ESPADA) ====================
+        if (roi.mobSwarmEnter || swarmEnterStreak > 0 || swarmHoldState != SwarmHoldState.IDLE) {
+            interruptRoamStickImmediate("MOB_SWARM_HOLD")
+        }
         if (swarmHoldState != SwarmHoldState.IDLE || roi.mobSwarmEnter || swarmEnterStreak > 0) {
             val swarmDecision = evaluateMobSwarmHold(
                 currentMode = currentMode,
@@ -1096,6 +1157,21 @@ class AutomationController(
             )
         }
 
+        if (now < roamStickReentryAllowedAtMs) {
+            val remCooldown = (roamStickReentryAllowedAtMs - now).coerceAtLeast(0L)
+            logTargetMode(targetState, roi, "action=SKIP reason=ROAM_REENTRY_${remCooldown}MS")
+            return AutoDecision(
+                mode = currentMode,
+                action = "SKIP",
+                reason = "ROAM_REENTRY_${remCooldown}MS",
+                crosshairState = CrosshairState.HIDDEN,
+                targetConf = roi.greenRatio,
+                tapCount = tapCount,
+                lastTapSummary = lastTapSummary,
+                a11yActive = true
+            )
+        }
+
         val attackArrowPreviewX = ATTACK_ARROW_X_FRAC * screenW
         val attackArrowPreviewY = ATTACK_ARROW_Y_FRAC * screenH
         val targetBtnPreviewX = TARGET_BTN_X_FRAC * screenW
@@ -1116,6 +1192,7 @@ class AutomationController(
             TargetAttackState.WAIT_ARROW_APPEAR -> {
                 if (roi.greenArrowVisible) {
                     arrowAppearFailures = 0
+                    resetNoTargetTracking()
                     logTargetMode(
                         state = TargetAttackState.WAIT_ARROW_APPEAR,
                         roi = roi,
@@ -1152,16 +1229,40 @@ class AutomationController(
                 } else {
                     arrowAppearFailures += 1
                     val failCount = arrowAppearFailures
+                    noTargetAttempts += 1
+                    if (noTargetStartedAtMs == 0L) {
+                        noTargetStartedAtMs = now
+                    }
                     targetState = TargetAttackState.CLICK_TARGET_BTN
                     logTargetMode(
                         state = TargetAttackState.WAIT_ARROW_APPEAR,
                         roi = roi,
-                        extra = "event=TIMEOUT fail=$failCount/$ARROW_FAILS_BEFORE_SWIPE next=CLICK_TARGET_BTN"
+                        extra = "event=TIMEOUT fail=$failCount/$ARROW_FAILS_BEFORE_SWIPE " +
+                            "noTarget=$noTargetAttempts elapsed=${(now - noTargetStartedAtMs).coerceAtLeast(0L)}ms " +
+                            "next=CLICK_TARGET_BTN"
                     )
+
+                    val noTargetElapsedMs = (now - noTargetStartedAtMs).coerceAtLeast(0L)
+                    val roamThresholdReached =
+                        noTargetAttempts >= ROAM_STICK_AFTER_ATTEMPTS || noTargetElapsedMs >= ROAM_STICK_AFTER_MS
+                    if (noTargetCameraSwipeAttempted && roamThresholdReached) {
+                        val safeOverlay = buildSafeOverlayRect(overlayBoundsOnScreen)
+                        tryDispatchRoamStick(
+                            currentMode = currentMode,
+                            a11y = a11y,
+                            screenW = screenW,
+                            screenH = screenH,
+                            safeOverlay = safeOverlay,
+                            attempts = noTargetAttempts,
+                            elapsedMs = noTargetElapsedMs,
+                            targetConf = roi.greenRatio
+                        )?.let { return it }
+                    }
 
                     if (failCount >= ARROW_FAILS_BEFORE_SWIPE) {
                         arrowAppearFailures = 0
                         val safeOverlay = buildSafeOverlayRect(overlayBoundsOnScreen)
+                        noTargetCameraSwipeAttempted = true
                         tryDispatchCameraSwipe(
                             currentMode = currentMode,
                             a11y = a11y,
@@ -1297,6 +1398,13 @@ class AutomationController(
             swordHoldInFlight = false
             swordHoldHeartbeatAtMs = 0L
             a11y.requestStopContinuousHold("WATCHDOG_TIMEOUT")
+        }
+        if (roamStickInFlight && gestureStartedAtMs > 0L && (now - gestureStartedAtMs) > MAX_GESTURE_IN_FLIGHT_SAFETY_MS) {
+            Log.w(TAG, "[AUTO] Watchdog da caminhada pelo analógico atingido; solicitando liberação.")
+            a11y.requestStopRoamStickGesture("WATCHDOG_TIMEOUT")
+            roamStickInFlight = false
+            gestureInFlight = false
+            gestureStartedAtMs = 0L
         }
     }
 
@@ -2064,36 +2172,7 @@ class AutomationController(
 
             SwarmHoldState.HOLDING -> {
                 if (swordHoldStartedAtMs > 0L && now - swordHoldStartedAtMs >= SWARM_HOLD_MAX_MS) {
-                    swordHoldKeepAlive = false
-                    swarmEnterStreak = 0
-                    swarmExitClearStreak = 0
-                    swarmHoldReentryAllowedAtMs = now + SWARM_HOLD_REENTRY_COOLDOWN_MS
-                    a11y.requestStopContinuousHold("SWARM_HOLD_MAX_DURATION")
-
-                    val holdStillActive = swordHoldInFlight || a11y.isContinuousHoldRunning()
-                    swarmHoldState = if (holdStillActive) SwarmHoldState.RELEASING else SwarmHoldState.IDLE
-                    if (!holdStillActive) {
-                        swordHoldStartedAtMs = 0L
-                        resetTargetStateMachine()
-                        cameraSettleUntilMs = now + POST_HOLD_RELEASE_SETTLE_MS
-                    }
-
-                    Log.i(
-                        TAG,
-                        "[AUTO] MOB_SWARM_HOLD state=MAX_DURATION_RELEASE cooldownMs=$SWARM_HOLD_REENTRY_COOLDOWN_MS"
-                    )
-                    return AutoDecision(
-                        mode = currentMode,
-                        action = "SKIP",
-                        reason = "SWARM_HOLD_MAX_DURATION",
-                        crosshairState = CrosshairState.HIDDEN,
-                        targetX = activeSwordX,
-                        targetY = activeSwordY,
-                        targetConf = roi.mobSwarmRatio,
-                        tapCount = tapCount,
-                        lastTapSummary = lastTapSummary,
-                        a11yActive = true
-                    )
+                    return stopSwarmHoldAtMax(currentMode, a11y, roi, now)
                 }
 
                 val safeSword = resolveSafeTapPoint(screenW, screenH, overlayBoundsOnScreen, SWORD_BTN_CANDIDATES)
@@ -2174,6 +2253,25 @@ class AutomationController(
                     }
                 }
 
+                if (swarmNextTargetProbeAtMs > 0L && now >= swarmNextTargetProbeAtMs) {
+                    swordHoldKeepAlive = false
+                    swarmHoldState = SwarmHoldState.PROBING_TARGET
+                    a11y.requestStopContinuousHold("SWARM_TARGET_PROBE")
+                    Log.i(TAG, "[AUTO] SWARM_PROBE_TARGET state=RELEASING_HOLD")
+                    return AutoDecision(
+                        mode = currentMode,
+                        action = "SKIP",
+                        reason = "SWARM_PROBE_RELEASE_HOLD",
+                        crosshairState = CrosshairState.PENDING_LOCK,
+                        targetX = TARGET_BTN_X_FRAC * screenW,
+                        targetY = TARGET_BTN_Y_FRAC * screenH,
+                        targetConf = roi.mobSwarmRatio,
+                        tapCount = tapCount,
+                        lastTapSummary = lastTapSummary,
+                        a11yActive = true
+                    )
+                }
+
                 // Se a sessão contínua caiu por qualquer interrupção do sistema enquanto o aglomerado persiste, renova
                 if (!swordHoldInFlight && !a11y.isContinuousHoldRunning() && !gestureInFlight) {
                     return startOrRenewSwordHold(
@@ -2203,6 +2301,109 @@ class AutomationController(
                     tapCount = tapCount,
                     lastTapSummary = lastTapSummary,
                     a11yActive = true
+                )
+            }
+
+            SwarmHoldState.PROBING_TARGET -> {
+                if (swordHoldStartedAtMs > 0L && now - swordHoldStartedAtMs >= SWARM_HOLD_MAX_MS) {
+                    return stopSwarmHoldAtMax(currentMode, a11y, roi, now)
+                }
+                if (swordHoldInFlight || a11y.isContinuousHoldRunning() || gestureInFlight) {
+                    return AutoDecision(
+                        mode = currentMode,
+                        action = "SKIP",
+                        reason = "SWARM_PROBE_WAIT_RELEASE",
+                        crosshairState = CrosshairState.HIDDEN,
+                        targetX = TARGET_BTN_X_FRAC * screenW,
+                        targetY = TARGET_BTN_Y_FRAC * screenH,
+                        targetConf = roi.mobSwarmRatio,
+                        tapCount = tapCount,
+                        lastTapSummary = lastTapSummary,
+                        a11yActive = true
+                    )
+                }
+                startSwarmTargetProbe(
+                    currentMode = currentMode,
+                    a11y = a11y,
+                    roi = roi,
+                    now = now,
+                    screenW = screenW,
+                    screenH = screenH,
+                    overlayBoundsOnScreen = overlayBoundsOnScreen
+                )
+            }
+
+            SwarmHoldState.WAIT_PROBE_ARROW -> {
+                if (gestureInFlight) {
+                    return AutoDecision(
+                        mode = currentMode,
+                        action = "SKIP",
+                        reason = "SWARM_PROBE_WAIT_TAP",
+                        crosshairState = CrosshairState.HIDDEN,
+                        targetConf = roi.greenRatio,
+                        tapCount = tapCount,
+                        lastTapSummary = lastTapSummary,
+                        a11yActive = true
+                    )
+                }
+                if (roi.greenArrowVisible) {
+                    swordHoldKeepAlive = false
+                    a11y.requestStopContinuousHold("SWARM_EXIT_ARROW_FOUND")
+                    swarmHoldState = SwarmHoldState.IDLE
+                    swarmHoldReentryAllowedAtMs = now + SWARM_HOLD_REENTRY_COOLDOWN_MS
+                    swarmNextTargetProbeAtMs = 0L
+                    swordHoldStartedAtMs = 0L
+                    swarmEnterStreak = 0
+                    swarmExitClearStreak = 0
+                    targetState = TargetAttackState.CLICK_ATTACK_ARROW
+                    Log.i(TAG, "[AUTO] SWARM_EXIT_ARROW_FOUND next=CLICK_ATTACK_ARROW")
+                    return executeClickAttackArrow(
+                        currentMode = currentMode,
+                        a11y = a11y,
+                        roi = roi,
+                        screenW = screenW,
+                        screenH = screenH,
+                        overlayBoundsOnScreen = overlayBoundsOnScreen
+                    )
+                }
+                if (swordHoldStartedAtMs > 0L && now - swordHoldStartedAtMs >= SWARM_HOLD_MAX_MS) {
+                    return stopSwarmHoldAtMax(currentMode, a11y, roi, now)
+                }
+
+                if (roi.mobSwarmKeep) {
+                    swarmExitClearStreak = 0
+                } else {
+                    swarmExitClearStreak += 1
+                    if (swarmExitClearStreak >= SWARM_EXIT_DEBOUNCE_READINGS) {
+                        swarmHoldState = SwarmHoldState.IDLE
+                        swordHoldStartedAtMs = 0L
+                        swarmNextTargetProbeAtMs = 0L
+                        swarmEnterStreak = 0
+                        swarmExitClearStreak = 0
+                        resetTargetStateMachine()
+                        cameraSettleUntilMs = now + POST_HOLD_RELEASE_SETTLE_MS
+                        Log.i(TAG, "[AUTO] MOB_SWARM_HOLD state=RELEASED reason=SWARM_CLEARED_DURING_PROBE")
+                        return AutoDecision(
+                            mode = currentMode,
+                            action = "SKIP",
+                            reason = "SWARM_RELEASED",
+                            crosshairState = CrosshairState.HIDDEN,
+                            targetConf = roi.mobSwarmRatio,
+                            tapCount = tapCount,
+                            lastTapSummary = lastTapSummary,
+                            a11yActive = true
+                        )
+                    }
+                }
+
+                return resumeSwarmSwordHold(
+                    currentMode = currentMode,
+                    a11y = a11y,
+                    roi = roi,
+                    now = now,
+                    screenW = screenW,
+                    screenH = screenH,
+                    overlayBoundsOnScreen = overlayBoundsOnScreen
                 )
             }
 
@@ -2242,6 +2443,200 @@ class AutomationController(
         }
     }
 
+    private fun stopSwarmHoldAtMax(
+        currentMode: AutoMode,
+        a11y: PocAccessibilityService,
+        roi: GreenArrowRoiResult,
+        now: Long
+    ): AutoDecision {
+        swordHoldKeepAlive = false
+        swarmEnterStreak = 0
+        swarmExitClearStreak = 0
+        swarmNextTargetProbeAtMs = 0L
+        swarmHoldReentryAllowedAtMs = now + SWARM_HOLD_REENTRY_COOLDOWN_MS
+        a11y.requestStopContinuousHold("SWARM_HOLD_MAX_DURATION")
+
+        val holdStillActive = swordHoldInFlight || a11y.isContinuousHoldRunning()
+        swarmHoldState = if (holdStillActive) SwarmHoldState.RELEASING else SwarmHoldState.IDLE
+        if (!holdStillActive) {
+            swordHoldStartedAtMs = 0L
+            resetTargetStateMachine()
+            cameraSettleUntilMs = now + POST_HOLD_RELEASE_SETTLE_MS
+        }
+
+        Log.i(
+            TAG,
+            "[AUTO] MOB_SWARM_HOLD state=MAX_DURATION_RELEASE cooldownMs=$SWARM_HOLD_REENTRY_COOLDOWN_MS"
+        )
+        return AutoDecision(
+            mode = currentMode,
+            action = "SKIP",
+            reason = "SWARM_HOLD_MAX_DURATION",
+            crosshairState = CrosshairState.HIDDEN,
+            targetX = activeSwordX,
+            targetY = activeSwordY,
+            targetConf = roi.mobSwarmRatio,
+            tapCount = tapCount,
+            lastTapSummary = lastTapSummary,
+            a11yActive = true
+        )
+    }
+
+    private fun startSwarmTargetProbe(
+        currentMode: AutoMode,
+        a11y: PocAccessibilityService,
+        roi: GreenArrowRoiResult,
+        now: Long,
+        screenW: Int,
+        screenH: Int,
+        overlayBoundsOnScreen: RectF
+    ): AutoDecision {
+        if (gestureInFlight || swordHoldInFlight || a11y.isContinuousHoldRunning()) {
+            return AutoDecision(
+                mode = currentMode,
+                action = "SKIP",
+                reason = "SWARM_PROBE_WAIT_GESTURE",
+                crosshairState = CrosshairState.HIDDEN,
+                targetConf = roi.mobSwarmRatio,
+                tapCount = tapCount,
+                lastTapSummary = lastTapSummary,
+                a11yActive = true
+            )
+        }
+
+        val safeTarget = resolveSafeTapPoint(screenW, screenH, overlayBoundsOnScreen, TARGET_BTN_CANDIDATES)
+        if (safeTarget == null) {
+            Log.w(TAG, "[AUTO] SWARM_PROBE_TARGET blocked=HUD")
+            return resumeSwarmSwordHold(
+                currentMode = currentMode,
+                a11y = a11y,
+                roi = roi,
+                now = now,
+                screenW = screenW,
+                screenH = screenH,
+                overlayBoundsOnScreen = overlayBoundsOnScreen
+            )
+        }
+
+        val (targetX, targetY) = safeTarget
+        gestureStartedAtMs = now
+        gestureInFlight = true
+        val dispatched = a11y.dispatchTapGesture(
+            x = targetX,
+            y = targetY,
+            durationMs = SHORT_TAP_DURATION_MS,
+            callbackHandler = callbackHandler
+        ) { completed ->
+            onSwarmTargetProbeFinished(completed)
+        }
+        if (!dispatched) {
+            gestureInFlight = false
+            gestureStartedAtMs = 0L
+            Log.w(TAG, "[AUTO] SWARM_PROBE_TARGET dispatch=rejected")
+            return resumeSwarmSwordHold(
+                currentMode = currentMode,
+                a11y = a11y,
+                roi = roi,
+                now = SystemClock.elapsedRealtime(),
+                screenW = screenW,
+                screenH = screenH,
+                overlayBoundsOnScreen = overlayBoundsOnScreen
+            )
+        }
+
+        tapCount += 1
+        lastTapSummary = "#$tapCount SWARM_PROBE_TARGET(${targetX.toInt()},${targetY.toInt()})"
+        Log.i(
+            TAG,
+            "[AUTO] SWARM_PROBE_TARGET x=${targetX.toInt()} y=${targetY.toInt()} " +
+                "dur=${SHORT_TAP_DURATION_MS}ms"
+        )
+        return AutoDecision(
+            mode = currentMode,
+            action = "TAP",
+            reason = "SWARM_PROBE_TARGET",
+            crosshairState = CrosshairState.TAPPING_LIVE,
+            targetX = targetX,
+            targetY = targetY,
+            targetConf = roi.mobSwarmRatio,
+            tapCount = tapCount,
+            lastTapSummary = lastTapSummary,
+            a11yActive = true
+        )
+    }
+
+    @Synchronized
+    private fun onSwarmTargetProbeFinished(completed: Boolean) {
+        val finishedAt = SystemClock.elapsedRealtime()
+        gestureInFlight = false
+        gestureStartedAtMs = 0L
+        if (mode != AutoMode.LIVE_SINGLE_TAP ||
+            reviveStep != ReviveStep.NONE ||
+            swarmHoldState != SwarmHoldState.PROBING_TARGET
+        ) {
+            return
+        }
+
+        if (completed) {
+            swarmHoldState = SwarmHoldState.WAIT_PROBE_ARROW
+            Log.i(TAG, "[AUTO] SWARM_PROBE_TARGET state=WAIT_GREEN_ARROW")
+        } else {
+            swarmHoldState = SwarmHoldState.HOLDING
+            swordHoldKeepAlive = true
+            swarmNextTargetProbeAtMs = finishedAt + SWARM_TARGET_PROBE_INTERVAL_MS
+            Log.w(TAG, "[AUTO] SWARM_PROBE_TARGET tap=cancelled resume=HOLD")
+        }
+    }
+
+    private fun resumeSwarmSwordHold(
+        currentMode: AutoMode,
+        a11y: PocAccessibilityService,
+        roi: GreenArrowRoiResult,
+        now: Long,
+        screenW: Int,
+        screenH: Int,
+        overlayBoundsOnScreen: RectF
+    ): AutoDecision {
+        if (swordHoldStartedAtMs > 0L && now - swordHoldStartedAtMs >= SWARM_HOLD_MAX_MS) {
+            return stopSwarmHoldAtMax(currentMode, a11y, roi, now)
+        }
+
+        val safeSword = resolveSafeTapPoint(screenW, screenH, overlayBoundsOnScreen, SWORD_BTN_CANDIDATES)
+        if (safeSword == null) {
+            swordHoldKeepAlive = false
+            swarmHoldState = SwarmHoldState.IDLE
+            swordHoldStartedAtMs = 0L
+            swarmNextTargetProbeAtMs = 0L
+            swarmEnterStreak = 0
+            swarmExitClearStreak = 0
+            resetTargetStateMachine()
+            cameraSettleUntilMs = now + POST_HOLD_RELEASE_SETTLE_MS
+            Log.w(TAG, "[AUTO] MOB_SWARM_HOLD state=BLOCKED_HUD_AFTER_PROBE")
+            return AutoDecision(
+                mode = currentMode,
+                action = "SKIP",
+                reason = "HUD_OVER_ESPADA",
+                crosshairState = CrosshairState.HIDDEN,
+                targetConf = roi.mobSwarmRatio,
+                tapCount = tapCount,
+                lastTapSummary = lastTapSummary,
+                a11yActive = true
+            )
+        }
+
+        swarmNextTargetProbeAtMs = now + SWARM_TARGET_PROBE_INTERVAL_MS
+        swordHoldKeepAlive = true
+        return startOrRenewSwordHold(
+            currentMode = currentMode,
+            a11y = a11y,
+            roi = roi,
+            now = now,
+            swordX = safeSword.first,
+            swordY = safeSword.second,
+            isRenewal = true
+        )
+    }
+
     private fun startOrRenewSwordHold(
         currentMode: AutoMode,
         a11y: PocAccessibilityService,
@@ -2255,6 +2650,9 @@ class AutomationController(
         activeSwordY = swordY
         if (!isRenewal || swordHoldStartedAtMs <= 0L) {
             swordHoldStartedAtMs = now
+            swarmNextTargetProbeAtMs = now + SWARM_TARGET_PROBE_INTERVAL_MS
+        } else if (swarmNextTargetProbeAtMs <= 0L) {
+            swarmNextTargetProbeAtMs = now + SWARM_TARGET_PROBE_INTERVAL_MS
         }
         swordHoldKeepAlive = true
         swordHoldInFlight = true
@@ -2276,6 +2674,7 @@ class AutomationController(
             swordHoldInFlight = false
             swordHoldHeartbeatAtMs = 0L
             swordHoldStartedAtMs = 0L
+            swarmNextTargetProbeAtMs = 0L
             swarmHoldState = SwarmHoldState.IDLE
             Log.w(TAG, "[AUTO] MOB_SWARM_HOLD state=DISPATCH_REJECTED x=${swordX.toInt()} y=${swordY.toInt()}")
             return AutoDecision(
@@ -2338,6 +2737,7 @@ class AutomationController(
         if (swarmHoldState == SwarmHoldState.RELEASING) {
             swarmHoldState = SwarmHoldState.IDLE
             swordHoldStartedAtMs = 0L
+            swarmNextTargetProbeAtMs = 0L
             swarmEnterStreak = 0
             swarmExitClearStreak = 0
             if (mode == AutoMode.LIVE_SINGLE_TAP && reviveStep == ReviveStep.NONE) {
@@ -2732,6 +3132,136 @@ class AutomationController(
         } else {
             null
         }
+    }
+
+    private fun tryDispatchRoamStick(
+        currentMode: AutoMode,
+        a11y: PocAccessibilityService,
+        screenW: Int,
+        screenH: Int,
+        safeOverlay: RectF?,
+        attempts: Int,
+        elapsedMs: Long,
+        targetConf: Float
+    ): AutoDecision? {
+        if (currentMode != AutoMode.LIVE_SINGLE_TAP ||
+            gestureInFlight ||
+            swordHoldInFlight ||
+            a11y.isContinuousHoldRunning() ||
+            SystemClock.elapsedRealtime() < roamStickReentryAllowedAtMs
+        ) {
+            return null
+        }
+
+        val segment = computeSafeRoamStickSegment(screenW, screenH, safeOverlay) ?: return null
+        val now = SystemClock.elapsedRealtime()
+        gestureStartedAtMs = now
+        gestureInFlight = true
+        roamStickInFlight = true
+        cameraSettleUntilMs = now + ROAM_STICK_DURATION_MS + ROAM_STICK_SETTLE_MS
+
+        val dispatched = a11y.dispatchRoamStickGesture(
+            startX = segment.startX,
+            startY = segment.startY,
+            endX = segment.endX,
+            endY = segment.endY,
+            durationMs = ROAM_STICK_DURATION_MS,
+            callbackHandler = callbackHandler
+        ) { completed ->
+            onRoamStickFinished(completed, segment.angleDegrees)
+        }
+
+        if (!dispatched) {
+            roamStickInFlight = false
+            gestureInFlight = false
+            gestureStartedAtMs = 0L
+            cameraSettleUntilMs = 0L
+            return null
+        }
+
+        nextRoamStickAngleIndex = (nextRoamStickAngleIndex + 1) % ROAM_STICK_ANGLES_DEGREES.size
+        Log.i(
+            TAG,
+            "[AUTO] ROAM_STICK angle=${segment.angleDegrees} dur=${ROAM_STICK_DURATION_MS}ms " +
+                "attempts=$attempts elapsed=${elapsedMs}ms from=(${segment.startX.toInt()},${segment.startY.toInt()}) " +
+                "to=(${segment.endX.toInt()},${segment.endY.toInt()})"
+        )
+        return AutoDecision(
+            mode = currentMode,
+            action = "ROAM_STICK",
+            reason = "NO_TARGET_${attempts}_ATTEMPTS",
+            crosshairState = CrosshairState.HIDDEN,
+            targetConf = targetConf,
+            tapCount = tapCount,
+            lastTapSummary = lastTapSummary,
+            a11yActive = true
+        )
+    }
+
+    private fun computeSafeRoamStickSegment(
+        screenW: Int,
+        screenH: Int,
+        safeOverlay: RectF?
+    ): RoamStickSegment? {
+        if (screenW < 320 || screenH < 320) return null
+
+        val startX = screenW * ROAM_STICK_CENTER_X_FRAC
+        val startY = screenH * ROAM_STICK_CENTER_Y_FRAC
+        val radius = (screenH * 0.055f).coerceIn(28f, 64f)
+        val angleDegrees = ROAM_STICK_ANGLES_DEGREES[nextRoamStickAngleIndex]
+        val angleRadians = Math.toRadians(angleDegrees.toDouble())
+        val endX = startX + (cos(angleRadians) * radius).toFloat()
+        val endY = startY + (sin(angleRadians) * radius).toFloat()
+        val pathBounds = RectF(
+            min(startX, endX) - 16f,
+            min(startY, endY) - 16f,
+            max(startX, endX) + 16f,
+            max(startY, endY) + 16f
+        )
+
+        if (pathBounds.left < 0f || pathBounds.top < 0f ||
+            pathBounds.right > screenW || pathBounds.bottom > screenH
+        ) {
+            return null
+        }
+        if (safeOverlay != null &&
+            safeOverlay.left < pathBounds.right &&
+            safeOverlay.right > pathBounds.left &&
+            safeOverlay.top < pathBounds.bottom &&
+            safeOverlay.bottom > pathBounds.top
+        ) {
+            return null
+        }
+
+        return RoamStickSegment(startX, startY, endX, endY, angleDegrees)
+    }
+
+    @Synchronized
+    private fun onRoamStickFinished(completed: Boolean, angleDegrees: Int) {
+        if (!roamStickInFlight) return
+
+        val finishedAt = SystemClock.elapsedRealtime()
+        roamStickInFlight = false
+        gestureInFlight = false
+        gestureStartedAtMs = 0L
+        cameraSettleUntilMs = if (
+            completed &&
+            mode == AutoMode.LIVE_SINGLE_TAP &&
+            reviveStep == ReviveStep.NONE &&
+            swarmHoldState == SwarmHoldState.IDLE
+        ) {
+            roamStickReentryAllowedAtMs = finishedAt + ROAM_STICK_REENTRY_COOLDOWN_MS
+            resetNoTargetTracking()
+            finishedAt + ROAM_STICK_SETTLE_MS
+        } else {
+            roamStickReentryAllowedAtMs = 0L
+            0L
+        }
+        Log.i(
+            TAG,
+            "[AUTO] ROAM_STICK_${if (completed) "DONE" else "CANCELLED"} angle=$angleDegrees " +
+                "settle=${if (completed) ROAM_STICK_SETTLE_MS else 0L}ms"
+        )
     }
 
     private fun tryDispatchCameraSwipe(

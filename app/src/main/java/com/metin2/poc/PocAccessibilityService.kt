@@ -27,6 +27,12 @@ class PocAccessibilityService : AccessibilityService() {
     private var activeHoldSessionId = 0
     private var holdRunning = false
     private var holdStopRequested = false
+    private val roamLock = Any()
+    private var activeRoamSessionId = 0
+    private var roamGestureRunning = false
+    private var roamStopRequested = false
+    private var roamStartX = 0f
+    private var roamStartY = 0f
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -39,12 +45,124 @@ class PocAccessibilityService : AccessibilityService() {
     }
 
     override fun onKeyEvent(event: KeyEvent?): Boolean {
-        // Kill-switch físico: Volume Down desliga imediatamente a automação e encerra qualquer hold ativo
+        // Kill-switch físico: Volume Down desliga a automação e interrompe holds e gestos ativos
         if (event?.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
             requestStopContinuousHold("VOLUME_DOWN_EMERGENCY")
+            requestStopRoamStickGesture("VOLUME_DOWN_EMERGENCY")
             emergencyStopListener?.invoke()
         }
         return false // Não consome o botão de volume do sistema
+    }
+
+    fun dispatchRoamStickGesture(
+        startX: Float,
+        startY: Float,
+        endX: Float,
+        endY: Float,
+        durationMs: Long,
+        callbackHandler: Handler?,
+        onFinished: (completed: Boolean) -> Unit
+    ): Boolean {
+        val sessionId: Int
+        synchronized(roamLock) {
+            if (roamGestureRunning) {
+                return false
+            }
+            activeRoamSessionId += 1
+            sessionId = activeRoamSessionId
+            roamGestureRunning = true
+            roamStopRequested = false
+            roamStartX = startX
+            roamStartY = startY
+        }
+
+        val path = Path().apply {
+            moveTo(startX, startY)
+            lineTo(endX, endY)
+        }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(80L, 1_000L)))
+            .build()
+
+        return try {
+            val accepted = dispatchGesture(
+                gesture,
+                object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        finishRoamSession(sessionId, true, onFinished)
+                    }
+
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        finishRoamSession(sessionId, false, onFinished)
+                    }
+                },
+                callbackHandler
+            )
+            if (!accepted) {
+                finishRoamSession(sessionId, false, onFinished)
+                Log.w(TAG, "[A11Y] dispatchRoamStickGesture retornou false.")
+            }
+            accepted
+        } catch (t: Throwable) {
+            finishRoamSession(sessionId, false, onFinished)
+            Log.e(TAG, "[A11Y] Exceção ao disparar gesto de caminhada pelo analógico.", t)
+            false
+        }
+    }
+
+    fun requestStopRoamStickGesture(reason: String = "STOP"): Boolean {
+        val releasePoint = synchronized(roamLock) {
+            if (!roamGestureRunning || roamStopRequested) {
+                return false
+            }
+            roamStopRequested = true
+            Pair(roamStartX, roamStartY)
+        }
+
+        val releasePath = Path().apply {
+            moveTo(releasePoint.first, releasePoint.second)
+            lineTo(releasePoint.first + 1f, releasePoint.second)
+        }
+        val releaseGesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(releasePath, 0L, 60L))
+            .build()
+
+        val accepted = try {
+            dispatchGesture(releaseGesture, null, null)
+        } catch (t: Throwable) {
+            Log.e(TAG, "[A11Y] Exceção ao interromper gesto de caminhada (reason=$reason).", t)
+            false
+        }
+        if (accepted) {
+            Log.i(TAG, "[A11Y] Gesto de caminhada interrompido (reason=$reason).")
+        } else {
+            synchronized(roamLock) {
+                if (roamGestureRunning) {
+                    roamStopRequested = false
+                }
+            }
+            Log.w(TAG, "[A11Y] Não foi possível despachar a liberação do analógico (reason=$reason).")
+        }
+        return accepted
+    }
+
+    private fun finishRoamSession(
+        sessionId: Int,
+        completed: Boolean,
+        onFinished: (completed: Boolean) -> Unit
+    ) {
+        val shouldNotify = synchronized(roamLock) {
+            if (activeRoamSessionId == sessionId && roamGestureRunning) {
+                roamGestureRunning = false
+                roamStopRequested = false
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldNotify) {
+            onFinished(completed)
+        }
     }
 
     fun isContinuousHoldRunning(): Boolean = synchronized(holdLock) { holdRunning }
@@ -374,11 +492,13 @@ class PocAccessibilityService : AccessibilityService() {
 
     override fun onInterrupt() {
         requestStopContinuousHold("SERVICE_INTERRUPT")
+        requestStopRoamStickGesture("SERVICE_INTERRUPT")
         Log.w(TAG, "[A11Y] PocAccessibilityService interrompido.")
     }
 
     override fun onDestroy() {
         requestStopContinuousHold("SERVICE_DESTROY")
+        requestStopRoamStickGesture("SERVICE_DESTROY")
         if (instance === this) {
             instance = null
         }
