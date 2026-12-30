@@ -188,11 +188,11 @@ class AutomationController(
         private const val RETORNAR_MIN_TEXT_RATIO = 0.018f
         private const val RETORNAR_MAX_TEXT_RATIO = 0.32f
 
-        // 3) ROI central de aglomerado de mobs/elites (círculo azul) + patches laterais de referência do terreno
-        private const val SWARM_ROI_LEFT_FRAC = 0.430f
-        private const val SWARM_ROI_RIGHT_FRAC = 0.570f
-        private const val SWARM_ROI_TOP_FRAC = 0.400f
-        private const val SWARM_ROI_BOTTOM_FRAC = 0.620f
+        // 3) ROI central estreita (raio 0.05 da tela) para mobs próximos, ignorando o anel externo
+        private const val SWARM_ROI_LEFT_FRAC = 0.450f
+        private const val SWARM_ROI_RIGHT_FRAC = 0.550f
+        private const val SWARM_ROI_TOP_FRAC = 0.450f
+        private const val SWARM_ROI_BOTTOM_FRAC = 0.550f
         // Exclui o miolo estrito do próprio personagem/montaria no centro da câmera
         private const val PLAYER_CORE_LEFT_FRAC = 0.484f
         private const val PLAYER_CORE_RIGHT_FRAC = 0.516f
