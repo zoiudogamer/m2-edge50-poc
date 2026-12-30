@@ -11,7 +11,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
-import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -47,7 +46,7 @@ class VisionPocService : Service() {
     companion object {
         private const val TAG = "M2POC"
         private const val LOOP_INTERVAL_MS = 330L // ~3.0 FPS (idêntico ao LOOP_DELAY=0.35s do PC)
-        private const val TARGET_CAPTURE_MAX_DIM = 640 // Escala direto no VirtualDisplay p/ evitar downscale em CPU
+        private const val TARGET_CAPTURE_MAX_DIM = 960 // Escala leve no VirtualDisplay preservando nitidez da seta verde
         private const val CROSSHAIR_SIZE_PX = 96
         private const val BUBBLE_SIZE_DP = 46
     }
@@ -55,7 +54,6 @@ class VisionPocService : Service() {
     private var projection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
-    private var detector: Yolo11TfliteDetector? = null
     private var automation: AutomationController? = null
 
     private var workerThread: HandlerThread? = null
@@ -83,7 +81,7 @@ class VisionPocService : Service() {
     @Volatile
     private var hudBoundsOnScreen = RectF()
 
-    private var frameBitmap: Bitmap? = null
+    private var lastRoiResult: GreenArrowRoiResult? = null
 
     private var curRealW = 0
     private var curRealH = 0
@@ -125,8 +123,8 @@ class VisionPocService : Service() {
 
         automation = AutomationController(callbackHandler = mainHandler)
         PocAccessibilityService.emergencyStopListener = {
+            automation?.forceOff("VOLUME_DOWN_EMERGENCY")
             mainHandler.post {
-                automation?.forceOff("VOLUME_DOWN_EMERGENCY")
                 refreshControlBarUi()
                 crosshairView?.visibility = View.GONE
             }
@@ -707,17 +705,13 @@ class VisionPocService : Service() {
         )
 
         running = true
+        lastRoiResult = null
         workerHandler?.post {
-            try {
-                detector = Yolo11TfliteDetector(applicationContext)
-                loopTick()
-            } catch (t: Throwable) {
-                Log.e(TAG, "Falha fatal ao carregar modelo TFLite", t)
-                mainHandler.post {
-                    visionTextView?.setTextColor(Color.RED)
-                    visionTextView?.text = "ERRO TFLite: ${t.javaClass.simpleName}: ${t.message}"
-                }
-            }
+            Log.i(
+                TAG,
+                "[INIT] Pipeline TARGET_MODE iniciado sem YOLO11 (cap=${curCapW}x${curCapH}, screen=${curRealW}x${curRealH})."
+            )
+            loopTick()
         }
     }
 
@@ -742,6 +736,7 @@ class VisionPocService : Service() {
         curRealH = newRealH
         curCapW = newCapW
         curCapH = newCapH
+        lastRoiResult = null
     }
 
     private fun loopTick() {
@@ -756,53 +751,33 @@ class VisionPocService : Service() {
         val image = imageReader?.acquireLatestImage()
         if (image != null) {
             try {
-                val imgW = image.width
-                val imgH = image.height
-                val plane = image.planes[0]
-                val rowPadding = plane.rowStride - plane.pixelStride * imgW
-                val strideWidth = imgW + rowPadding / plane.pixelStride
+                lastRoiResult = AutomationController.inspectGreenArrowRoi(image)
+            } catch (t: Throwable) {
+                Log.e(TAG, "Erro ao inspecionar ROI da seta verde", t)
+            } finally {
+                image.close()
+            }
+        }
 
-                if (frameBitmap == null || frameBitmap?.width != strideWidth || frameBitmap?.height != imgH) {
-                    frameBitmap?.recycle()
-                    frameBitmap = Bitmap.createBitmap(strideWidth, imgH, Bitmap.Config.ARGB_8888)
-                }
-                plane.buffer.rewind()
-                frameBitmap!!.copyPixelsFromBuffer(plane.buffer)
-
-                // Decodifica até o piso mínimo (0.05f) para que ajustes de Thr durante a inferência (~2s) tenham efeito imediato
-                val res = detector!!.detect(
-                    rawBufferBitmap = frameBitmap!!,
-                    validSrcW = imgW,
-                    validSrcH = imgH,
-                    realScreenW = curRealW,
-                    realScreenH = curRealH,
-                    confThreshold = AutomationController.MIN_DETECTION_FLOOR
-                )
-
-                val activeThr = (automation?.confThreshold ?: 0.45f)
-                    .coerceAtLeast(AutomationController.MIN_DETECTION_FLOOR)
-                val visibleStones = res.stones.filter { it.conf >= activeThr }
-
-                val decision = automation!!.evaluate(
-                    res = res,
+        val roi = lastRoiResult
+        if (roi != null) {
+            try {
+                val auto = automation!!
+                val decision = auto.evaluateTargetCycle(
+                    roi = roi,
                     screenW = curRealW,
                     screenH = curRealH,
                     overlayBoundsOnScreen = hudBoundsOnScreen
                 )
 
-                val (color, msg) = when {
-                    res.errorMsg != null -> Color.YELLOW to "AVISO: ${res.errorMsg}"
-                    res.isBlackFrame -> Color.RED to "TELA PRETA (selecione 'Tela inteira' no popup) | ${res.backend}"
-                    else -> {
-                        val nearest = visibleStones.firstOrNull()
-                        val targetTxt = if (nearest != null) {
-                            " | Alvo1:(${nearest.screenCenterX.toInt()},${nearest.screenCenterY.toInt()}) c=${"%.2f".format(nearest.conf)}"
-                        } else ""
-                        val txt = "[${res.backend} | ${res.gpuStatus}] " +
-                            "prep/run/post:${res.prepMs}/${res.runMs}/${res.postMs}ms (tot:${res.inferenceMs}ms) | " +
-                            "Pedras:${visibleStones.size}$targetTxt | maxRaw:${"%.2f".format(res.maxRawConf)}"
-                        Color.GREEN to txt
-                    }
+                val (color, msg) = if (roi.isBlackFrame) {
+                    Color.RED to "TELA PRETA (selecione 'Tela inteira' no popup) | TARGET_MODE"
+                } else {
+                    val arrowLabel = if (roi.greenArrowVisible) "SETA:ON" else "SETA:OFF"
+                    val txt = "[TARGET_MODE | ${auto.currentTargetStateName()}] $arrowLabel | " +
+                        "greenPx:${roi.greenPx}/${roi.totalRoiPx} (min:${roi.minRequiredPx}, ${"%.1f".format(roi.greenRatio * 100f)}%) | " +
+                        "roi:${roi.checkMs}ms"
+                    Color.GREEN to txt
                 }
 
                 mainHandler.post {
@@ -813,8 +788,6 @@ class VisionPocService : Service() {
                 }
             } catch (t: Throwable) {
                 Log.e(TAG, "Erro no loopTick", t)
-            } finally {
-                image.close()
             }
         }
         workerHandler?.postDelayed({ loopTick() }, LOOP_INTERVAL_MS)
@@ -830,9 +803,7 @@ class VisionPocService : Service() {
         runCatching { imageReader?.close() }
         runCatching { projection?.stop() }
         workerThread?.quitSafely()
-        detector?.close()
-        frameBitmap?.recycle()
-        frameBitmap = null
+        lastRoiResult = null
         crosshairView?.let { runCatching { windowManager?.removeView(it) } }
         crosshairView = null
         bubbleView?.let { runCatching { windowManager?.removeView(it) } }
