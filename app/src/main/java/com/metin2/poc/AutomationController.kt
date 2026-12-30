@@ -189,10 +189,10 @@ class AutomationController(
         private const val RETORNAR_MAX_TEXT_RATIO = 0.32f
 
         // 3) ROI central estreita (raio 0.05 da tela) para mobs próximos, ignorando o anel externo
-        private const val SWARM_ROI_LEFT_FRAC = 0.450f
-        private const val SWARM_ROI_RIGHT_FRAC = 0.550f
-        private const val SWARM_ROI_TOP_FRAC = 0.450f
-        private const val SWARM_ROI_BOTTOM_FRAC = 0.550f
+        private const val SWARM_ROI_LEFT_FRAC = 0.475f
+        private const val SWARM_ROI_RIGHT_FRAC = 0.525f
+        private const val SWARM_ROI_TOP_FRAC = 0.470f
+        private const val SWARM_ROI_BOTTOM_FRAC = 0.530f
         // Exclui o miolo estrito do próprio personagem/montaria no centro da câmera
         private const val PLAYER_CORE_LEFT_FRAC = 0.484f
         private const val PLAYER_CORE_RIGHT_FRAC = 0.516f
@@ -216,6 +216,8 @@ class AutomationController(
         // ==================== TEMPOS E DEBOUNCES ====================
         private const val SHORT_TAP_DURATION_MS = 80L
         private const val SWORD_HOLD_CHUNK_MS = 550L
+        private const val SWARM_HOLD_MAX_MS = 8_000L
+        private const val SWARM_HOLD_REENTRY_COOLDOWN_MS = 4_000L
         private const val POST_HOLD_RELEASE_SETTLE_MS = 280L
 
         private const val WAIT_ARROW_APPEAR_TIMEOUT_MS = 1500L
@@ -235,7 +237,7 @@ class AutomationController(
         private const val REVIVE_POST_BUFF_SETTLE_MS = 600L
 
         private const val SWARM_ENTER_DEBOUNCE_READINGS = 2
-        private const val SWARM_EXIT_DEBOUNCE_READINGS = 3
+        private const val SWARM_EXIT_DEBOUNCE_READINGS = 5
 
         // Parâmetros de proteção de overlay e giro automático de câmera
         private const val TAP_OVERLAY_PADDING_PX = 8f
@@ -617,6 +619,12 @@ class AutomationController(
     @Volatile
     private var swordHoldHeartbeatAtMs: Long = 0L
 
+    @Volatile
+    private var swordHoldStartedAtMs: Long = 0L
+
+    @Volatile
+    private var swarmHoldReentryAllowedAtMs: Long = 0L
+
     private var activeSwordX: Float = -1f
     private var activeSwordY: Float = -1f
 
@@ -737,6 +745,7 @@ class AutomationController(
     private fun interruptSwordHoldImmediate(reason: String) {
         val wasActive = swarmHoldState != SwarmHoldState.IDLE || swordHoldInFlight || swordHoldKeepAlive
         swordHoldKeepAlive = false
+        swordHoldStartedAtMs = 0L
         swarmEnterStreak = 0
         swarmExitClearStreak = 0
         PocAccessibilityService.instance?.requestStopContinuousHold(reason)
@@ -975,6 +984,7 @@ class AutomationController(
                     // Interrompe imediatamente ciclo normal e qualquer hold da espada
                     if (swarmHoldState != SwarmHoldState.IDLE || swordHoldInFlight || swordHoldKeepAlive) {
                         swordHoldKeepAlive = false
+                        swordHoldStartedAtMs = 0L
                         swarmEnterStreak = 0
                         swarmExitClearStreak = 0
                         swarmHoldState = SwarmHoldState.IDLE
@@ -1976,6 +1986,11 @@ class AutomationController(
                     return null
                 }
 
+                if (now < swarmHoldReentryAllowedAtMs) {
+                    swarmEnterStreak = 0
+                    return null
+                }
+
                 swarmEnterStreak += 1
                 if (swarmEnterStreak < SWARM_ENTER_DEBOUNCE_READINGS) {
                     Log.i(
@@ -2048,6 +2063,39 @@ class AutomationController(
             }
 
             SwarmHoldState.HOLDING -> {
+                if (swordHoldStartedAtMs > 0L && now - swordHoldStartedAtMs >= SWARM_HOLD_MAX_MS) {
+                    swordHoldKeepAlive = false
+                    swarmEnterStreak = 0
+                    swarmExitClearStreak = 0
+                    swarmHoldReentryAllowedAtMs = now + SWARM_HOLD_REENTRY_COOLDOWN_MS
+                    a11y.requestStopContinuousHold("SWARM_HOLD_MAX_DURATION")
+
+                    val holdStillActive = swordHoldInFlight || a11y.isContinuousHoldRunning()
+                    swarmHoldState = if (holdStillActive) SwarmHoldState.RELEASING else SwarmHoldState.IDLE
+                    if (!holdStillActive) {
+                        swordHoldStartedAtMs = 0L
+                        resetTargetStateMachine()
+                        cameraSettleUntilMs = now + POST_HOLD_RELEASE_SETTLE_MS
+                    }
+
+                    Log.i(
+                        TAG,
+                        "[AUTO] MOB_SWARM_HOLD state=MAX_DURATION_RELEASE cooldownMs=$SWARM_HOLD_REENTRY_COOLDOWN_MS"
+                    )
+                    return AutoDecision(
+                        mode = currentMode,
+                        action = "SKIP",
+                        reason = "SWARM_HOLD_MAX_DURATION",
+                        crosshairState = CrosshairState.HIDDEN,
+                        targetX = activeSwordX,
+                        targetY = activeSwordY,
+                        targetConf = roi.mobSwarmRatio,
+                        tapCount = tapCount,
+                        lastTapSummary = lastTapSummary,
+                        a11yActive = true
+                    )
+                }
+
                 val safeSword = resolveSafeTapPoint(screenW, screenH, overlayBoundsOnScreen, SWORD_BTN_CANDIDATES)
                 if (safeSword == null) {
                     swordHoldKeepAlive = false
@@ -2056,6 +2104,9 @@ class AutomationController(
                         SwarmHoldState.RELEASING
                     } else {
                         SwarmHoldState.IDLE
+                    }
+                    if (swarmHoldState == SwarmHoldState.IDLE) {
+                        swordHoldStartedAtMs = 0L
                     }
                     Log.w(TAG, "[AUTO] MOB_SWARM_HOLD state=BLOCKED_HUD_RELEASE")
                     return AutoDecision(
@@ -2099,6 +2150,7 @@ class AutomationController(
                             )
                         } else {
                             swarmHoldState = SwarmHoldState.IDLE
+                            swordHoldStartedAtMs = 0L
                             resetTargetStateMachine()
                             cameraSettleUntilMs = now + POST_HOLD_RELEASE_SETTLE_MS
                             Log.i(TAG, "[AUTO] MOB_SWARM_HOLD state=RELEASED next=CLICK_TARGET_BTN")
@@ -2169,6 +2221,7 @@ class AutomationController(
                     )
                 } else {
                     swarmHoldState = SwarmHoldState.IDLE
+                    swordHoldStartedAtMs = 0L
                     swarmEnterStreak = 0
                     swarmExitClearStreak = 0
                     resetTargetStateMachine()
@@ -2200,6 +2253,9 @@ class AutomationController(
     ): AutoDecision {
         activeSwordX = swordX
         activeSwordY = swordY
+        if (!isRenewal || swordHoldStartedAtMs <= 0L) {
+            swordHoldStartedAtMs = now
+        }
         swordHoldKeepAlive = true
         swordHoldInFlight = true
         swordHoldHeartbeatAtMs = now
@@ -2219,6 +2275,7 @@ class AutomationController(
             swordHoldKeepAlive = false
             swordHoldInFlight = false
             swordHoldHeartbeatAtMs = 0L
+            swordHoldStartedAtMs = 0L
             swarmHoldState = SwarmHoldState.IDLE
             Log.w(TAG, "[AUTO] MOB_SWARM_HOLD state=DISPATCH_REJECTED x=${swordX.toInt()} y=${swordY.toInt()}")
             return AutoDecision(
@@ -2280,6 +2337,7 @@ class AutomationController(
         swordHoldHeartbeatAtMs = 0L
         if (swarmHoldState == SwarmHoldState.RELEASING) {
             swarmHoldState = SwarmHoldState.IDLE
+            swordHoldStartedAtMs = 0L
             swarmEnterStreak = 0
             swarmExitClearStreak = 0
             if (mode == AutoMode.LIVE_SINGLE_TAP && reviveStep == ReviveStep.NONE) {
