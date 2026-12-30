@@ -1,11 +1,14 @@
 package com.metin2.poc
 
+import android.content.SharedPreferences
 import android.graphics.RectF
 import android.media.Image
 import android.os.Handler
 import android.os.SystemClock
 import android.util.Log
+import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.min
 
 enum class AutoMode(val shortLabel: String) {
     OFF("OFF"),
@@ -17,7 +20,7 @@ enum class CrosshairState {
     HIDDEN,
     PENDING_LOCK,   // Aguardando seta verde ou transição do ciclo
     LOCKED_DRY,     // Ponto validado em DRY_RUN (pronto p/ tocar, sem toque real)
-    TAPPING_LIVE,   // Toque real disparado
+    TAPPING_LIVE,   // Toque/hold real disparado
     BLOCKED_NO_A11Y // Modo LIVE ativo, mas serviço de acessibilidade desligado
 }
 
@@ -28,6 +31,26 @@ enum class TargetAttackState {
     WAIT_ARROW_GONE
 }
 
+enum class ReviveStep {
+    NONE,
+    WAIT_5000MS_BEFORE_TAP,
+    TAP_RETORNAR_AQUI,
+    WAIT_RESPAWN_LOAD,
+    CLICK_FURIA,
+    WAIT_3000MS_AFTER_FURIA,
+    CLICK_LAMINA,
+    WAIT_3000MS_AFTER_LAMINA,
+    CLICK_MONTARIA,
+    WAIT_AFTER_MONTARIA,
+    CLICK_BUFF
+}
+
+enum class SwarmHoldState {
+    IDLE,
+    HOLDING,
+    RELEASING
+}
+
 data class GreenArrowRoiResult(
     val greenArrowVisible: Boolean,
     val greenPx: Int,
@@ -35,12 +58,19 @@ data class GreenArrowRoiResult(
     val greenRatio: Float,
     val minRequiredPx: Int,
     val isBlackFrame: Boolean,
+    val retornarAquiVisible: Boolean = false,
+    val retornarSlateRatio: Float = 0f,
+    val retornarTextRatio: Float = 0f,
+    val mobSwarmEnter: Boolean = false,
+    val mobSwarmKeep: Boolean = false,
+    val mobSwarmRatio: Float = 0f,
+    val mobSwarmActiveQuadrants: Int = 0,
     val checkMs: Long = 0L
 )
 
 data class AutoDecision(
     val mode: AutoMode,
-    val action: String, // "OFF" | "SKIP" | "TAP" | "CAMERA_SWIPE_L" | "CAMERA_SWIPE_R"
+    val action: String, // "OFF" | "SKIP" | "TAP" | "HOLD" | "CAMERA_SWIPE_L" | "CAMERA_SWIPE_R"
     val reason: String,
     val crosshairState: CrosshairState,
     val targetX: Float = -1f,
@@ -52,20 +82,91 @@ data class AutoDecision(
 )
 
 class AutomationController(
-    private val callbackHandler: Handler? = null
+    private val callbackHandler: Handler? = null,
+    private val prefs: SharedPreferences? = null
 ) {
     companion object {
         private const val TAG = "M2POC"
         const val MIN_DETECTION_FLOOR = 0.05f
         private val THRESHOLD_PRESETS = floatArrayOf(0.45f, 0.35f, 0.25f, 0.10f, 0.05f)
 
-        // 1) Pontos fixos de toque em fração da tela em paisagem
-        const val TARGET_BTN_X_FRAC = 0.23f
-        const val TARGET_BTN_Y_FRAC = 0.76f
-        const val ATTACK_ARROW_X_FRAC = 0.33f
-        const val ATTACK_ARROW_Y_FRAC = 0.19f
+        const val PREF_KEY_ARROW_TIMEOUT_SEC = "arrow_timeout_sec"
+        const val MIN_ARROW_TIMEOUT_SEC = 1
+        const val MAX_ARROW_TIMEOUT_SEC = 10
+        const val DEFAULT_ARROW_TIMEOUT_SEC = 5
 
-        // 2) ROI leve ao redor da seta verde de ataque (sem inferência YOLO11)
+        // ==================== COORDENADAS NORMALIZADAS (PAISAGEM) ====================
+        // Ciclo normal: Botão "Alvo" e seta verde de ataque na barra superior do alvo
+        const val TARGET_BTN_X_FRAC = 0.230f
+        const val TARGET_BTN_Y_FRAC = 0.760f
+        const val ATTACK_ARROW_X_FRAC = 0.330f
+        const val ATTACK_ARROW_Y_FRAC = 0.190f
+
+        // Revive ("Retornar aqui" no canto superior esquerdo)
+        const val RETORNAR_AQUI_X_FRAC = 0.133f
+        const val RETORNAR_AQUI_Y_FRAC = 0.139f
+
+        // Sequência pós-revive: Fúria (círculo lilás 1), Lâmina (círculo lilás 2), Montaria (círculo vermelho) e Buff
+        const val SKILL_FURIA_X_FRAC = 0.897f
+        const val SKILL_FURIA_Y_FRAC = 0.589f
+        const val SKILL_LAMINA_X_FRAC = 0.950f
+        const val SKILL_LAMINA_Y_FRAC = 0.580f
+        const val MOUNT_BTN_X_FRAC = 0.753f
+        const val MOUNT_BTN_Y_FRAC = 0.770f
+        const val SKILL_BUFF_X_FRAC = 0.852f
+        const val SKILL_BUFF_Y_FRAC = 0.625f
+
+        // Combate em aglomerado: Espada (círculo amarelo)
+        const val SWORD_BTN_X_FRAC = 0.917f
+        const val SWORD_BTN_Y_FRAC = 0.734f
+
+        // Candidatos internos a cada botão (primário + fallbacks seguros caso o HUD cubra parte do botão)
+        private val TARGET_BTN_CANDIDATES = arrayOf(
+            TARGET_BTN_X_FRAC to TARGET_BTN_Y_FRAC,
+            0.222f to 0.750f,
+            0.238f to 0.770f
+        )
+        private val ATTACK_ARROW_CANDIDATES = arrayOf(
+            ATTACK_ARROW_X_FRAC to ATTACK_ARROW_Y_FRAC,
+            0.324f to 0.184f,
+            0.336f to 0.196f
+        )
+        private val RETORNAR_AQUI_CANDIDATES = arrayOf(
+            RETORNAR_AQUI_X_FRAC to RETORNAR_AQUI_Y_FRAC,
+            0.188f to 0.139f,
+            0.078f to 0.139f,
+            0.205f to 0.146f
+        )
+        private val SKILL_FURIA_CANDIDATES = arrayOf(
+            SKILL_FURIA_X_FRAC to SKILL_FURIA_Y_FRAC,
+            0.890f to 0.582f,
+            0.904f to 0.596f
+        )
+        private val SKILL_LAMINA_CANDIDATES = arrayOf(
+            SKILL_LAMINA_X_FRAC to SKILL_LAMINA_Y_FRAC,
+            0.943f to 0.573f,
+            0.957f to 0.587f
+        )
+        private val MOUNT_BTN_CANDIDATES = arrayOf(
+            MOUNT_BTN_X_FRAC to MOUNT_BTN_Y_FRAC,
+            0.746f to 0.760f,
+            0.760f to 0.780f
+        )
+        private val SKILL_BUFF_CANDIDATES = arrayOf(
+            SKILL_BUFF_X_FRAC to SKILL_BUFF_Y_FRAC,
+            0.845f to 0.618f,
+            0.859f to 0.632f
+        )
+        private val SWORD_BTN_CANDIDATES = arrayOf(
+            SWORD_BTN_X_FRAC to SWORD_BTN_Y_FRAC,
+            0.900f to 0.708f,
+            0.934f to 0.760f,
+            0.934f to 0.708f,
+            0.900f to 0.760f
+        )
+
+        // ==================== ROIs LEVES (SEM INFERÊNCIA PESADA) ====================
+        // 1) ROI da seta verde de ataque
         const val ARROW_ROI_LEFT_FRAC = 0.30f
         const val ARROW_ROI_RIGHT_FRAC = 0.37f
         const val ARROW_ROI_TOP_FRAC = 0.14f
@@ -73,16 +174,71 @@ class AutomationController(
 
         const val GREEN_MIN_G = 110
         const val GREEN_DOMINANCE_DELTA = 35
-        private const val GREEN_MIN_RATIO = 0.008f // >= 0.8% dos pixels da ROI
-        private const val GREEN_MIN_PIXELS = 12    // Piso absoluto contra ruído isolado
+        private const val GREEN_MIN_RATIO = 0.008f
+        private const val GREEN_MIN_PIXELS = 12
 
-        // 3) Tempos e contadores da máquina de estados por botões
+        // 2) ROI dupla da janela de morte ("Retornar aqui" + "Retornar na cidade") à direita da bolinha M2 padrão
+        private const val RETORNAR_ROI_LEFT_FRAC = 0.095f
+        private const val RETORNAR_ROI_RIGHT_FRAC = 0.220f
+        private const val RETORNAR_BAND1_TOP_FRAC = 0.118f
+        private const val RETORNAR_BAND1_BOTTOM_FRAC = 0.158f
+        private const val RETORNAR_BAND2_TOP_FRAC = 0.184f
+        private const val RETORNAR_BAND2_BOTTOM_FRAC = 0.226f
+        private const val RETORNAR_MIN_SLATE_RATIO = 0.45f
+        private const val RETORNAR_MIN_TEXT_RATIO = 0.018f
+        private const val RETORNAR_MAX_TEXT_RATIO = 0.32f
+
+        // 3) ROI central de aglomerado de mobs/elites (círculo azul) + patches laterais de referência do terreno
+        private const val SWARM_ROI_LEFT_FRAC = 0.430f
+        private const val SWARM_ROI_RIGHT_FRAC = 0.570f
+        private const val SWARM_ROI_TOP_FRAC = 0.400f
+        private const val SWARM_ROI_BOTTOM_FRAC = 0.620f
+        // Exclui o miolo estrito do próprio personagem/montaria no centro da câmera
+        private const val PLAYER_CORE_LEFT_FRAC = 0.484f
+        private const val PLAYER_CORE_RIGHT_FRAC = 0.516f
+        private const val PLAYER_CORE_TOP_FRAC = 0.472f
+        private const val PLAYER_CORE_BOTTOM_FRAC = 0.546f
+        // Patches de referência do chão (esquerda e direita, fora da UI)
+        private const val BG_LEFT_PATCH_X0 = 0.260f
+        private const val BG_LEFT_PATCH_X1 = 0.340f
+        private const val BG_RIGHT_PATCH_X0 = 0.660f
+        private const val BG_RIGHT_PATCH_X1 = 0.740f
+        private const val BG_PATCH_Y0 = 0.360f
+        private const val BG_PATCH_Y1 = 0.580f
+
+        private const val SWARM_ENTER_TOTAL_RATIO = 0.22f
+        private const val SWARM_ENTER_QUAD_RATIO = 0.15f
+        private const val SWARM_ENTER_MIN_QUADRANTS = 3
+        private const val SWARM_KEEP_TOTAL_RATIO = 0.14f
+        private const val SWARM_KEEP_QUAD_RATIO = 0.14f
+        private const val SWARM_KEEP_MIN_QUADRANTS = 2
+
+        // ==================== TEMPOS E DEBOUNCES ====================
         private const val SHORT_TAP_DURATION_MS = 80L
+        private const val SWORD_HOLD_CHUNK_MS = 550L
+        private const val POST_HOLD_RELEASE_SETTLE_MS = 280L
+
         private const val WAIT_ARROW_APPEAR_TIMEOUT_MS = 1500L
         private const val ARROW_GONE_DEBOUNCE_READINGS = 2
         private const val ARROW_FAILS_BEFORE_SWIPE = 3
+        private const val ARROW_RETRY_SETTLE_MS = 450L
 
-        // Parâmetros do giro automático de câmera após falhas seguidas sem seta verde
+        private const val REVIVE_DETECT_DEBOUNCE_READINGS = 2
+        private const val REVIVE_PRE_TAP_WAIT_MS = 5_000L
+        private const val REVIVE_POST_TAP_MIN_SETTLE_MS = 1_200L
+        private const val REVIVE_RESPAWN_CLEAR_READINGS = 3
+        private const val REVIVE_RETRY_TAP_AFTER_MS = 1_800L
+        private const val REVIVE_MAX_TAP_RETRIES = 4
+        private const val REVIVE_MAX_LOAD_WAIT_MS = 10_000L
+        private const val REVIVE_SKILL_WAIT_MS = 3_000L
+        private const val REVIVE_AFTER_MOUNT_WAIT_MS = 2_000L
+        private const val REVIVE_POST_BUFF_SETTLE_MS = 600L
+
+        private const val SWARM_ENTER_DEBOUNCE_READINGS = 2
+        private const val SWARM_EXIT_DEBOUNCE_READINGS = 3
+
+        // Parâmetros de proteção de overlay e giro automático de câmera
+        private const val TAP_OVERLAY_PADDING_PX = 8f
         private const val OVERLAY_PADDING_PX = 28f
         private const val CAMERA_SWIPE_DURATION_MS = 250L
         private const val CAMERA_SWIPE_COOLDOWN_MS = 2000L
@@ -93,10 +249,18 @@ class AutomationController(
         private const val MAX_GESTURE_IN_FLIGHT_SAFETY_MS = 5_000L
 
         /**
-         * Verifica apenas a pequena ROI da seta verde (x: 0.30..0.37, y: 0.14..0.24)
-         * diretamente no buffer RGBA_8888 capturado pelo MediaProjection, sem rodar YOLO11.
+         * Inspeciona em passagem única e leve (< 0.3ms, sem YOLO11):
+         *  1) Integridade do frame (tela preta do MediaProjection)
+         *  2) ROI da seta verde de ataque (x: 0.30..0.37, y: 0.14..0.24)
+         *  3) ROI dupla da janela de morte "Retornar aqui" (canto superior esquerdo, ignorando área coberta pelo HUD)
+         *  4) ROI central de aglomerado de mobs/elites comparada ao terreno local (4 quadrantes ao redor do personagem)
          */
-        fun inspectGreenArrowRoi(image: Image): GreenArrowRoiResult {
+        fun inspectGreenArrowRoi(
+            image: Image,
+            realScreenW: Int = 0,
+            realScreenH: Int = 0,
+            overlayBoundsOnScreen: RectF? = null
+        ): GreenArrowRoiResult {
             val t0 = SystemClock.elapsedRealtime()
             val imgW = image.width
             val imgH = image.height
@@ -118,7 +282,18 @@ class AutomationController(
             val pixelStride = plane.pixelStride
             val bufLimit = buf.limit()
 
-            // Amostragem esparsa rápida para identificar captura bloqueada/tela preta do Android 14/15
+            // Mapeia bounds atuais do HUD/bolinha para coordenadas da imagem capturada, evitando falsos positivos da própria UI
+            val hasHudRect = overlayBoundsOnScreen != null && !overlayBoundsOnScreen.isEmpty && realScreenW > 0 && realScreenH > 0
+            val hudImgLeft = if (hasHudRect) (overlayBoundsOnScreen!!.left * imgW / realScreenW).toInt() - 2 else -1
+            val hudImgTop = if (hasHudRect) (overlayBoundsOnScreen!!.top * imgH / realScreenH).toInt() - 2 else -1
+            val hudImgRight = if (hasHudRect) (overlayBoundsOnScreen!!.right * imgW / realScreenW).toInt() + 2 else -1
+            val hudImgBottom = if (hasHudRect) (overlayBoundsOnScreen!!.bottom * imgH / realScreenH).toInt() + 2 else -1
+
+            fun isCoveredByHud(ix: Int, iy: Int): Boolean {
+                return hasHudRect && ix in hudImgLeft..hudImgRight && iy in hudImgTop..hudImgBottom
+            }
+
+            // 1) Amostragem esparsa rápida para identificar captura bloqueada/tela preta do Android 14/15
             val stepX = max(1, imgW / 32)
             val stepY = max(1, imgH / 18)
             var sampledPx = 0
@@ -128,14 +303,16 @@ class AutomationController(
                 val rowBase = sy * rowStride
                 var sx = 0
                 while (sx < imgW) {
-                    val off = rowBase + sx * pixelStride
-                    if (off >= 0 && off + 2 < bufLimit) {
-                        val r = buf.get(off).toInt() and 0xFF
-                        val g = buf.get(off + 1).toInt() and 0xFF
-                        val b = buf.get(off + 2).toInt() and 0xFF
-                        sampledPx++
-                        if ((r or g or b) > 10) {
-                            nonBlackPx++
+                    if (!isCoveredByHud(sx, sy)) {
+                        val off = rowBase + sx * pixelStride
+                        if (off >= 0 && off + 2 < bufLimit) {
+                            val r = buf.get(off).toInt() and 0xFF
+                            val g = buf.get(off + 1).toInt() and 0xFF
+                            val b = buf.get(off + 2).toInt() and 0xFF
+                            sampledPx++
+                            if ((r or g or b) > 10) {
+                                nonBlackPx++
+                            }
                         }
                     }
                     sx += stepX
@@ -144,17 +321,18 @@ class AutomationController(
             }
             val isBlackFrame = sampledPx > 0 && nonBlackPx <= 2
 
-            val x0 = (ARROW_ROI_LEFT_FRAC * imgW).toInt().coerceIn(0, imgW - 1)
-            val x1 = (ARROW_ROI_RIGHT_FRAC * imgW).toInt().coerceIn(x0 + 1, imgW)
-            val y0 = (ARROW_ROI_TOP_FRAC * imgH).toInt().coerceIn(0, imgH - 1)
-            val y1 = (ARROW_ROI_BOTTOM_FRAC * imgH).toInt().coerceIn(y0 + 1, imgH)
+            // 2) ROI da seta verde
+            val ax0 = (ARROW_ROI_LEFT_FRAC * imgW).toInt().coerceIn(0, imgW - 1)
+            val ax1 = (ARROW_ROI_RIGHT_FRAC * imgW).toInt().coerceIn(ax0 + 1, imgW)
+            val ay0 = (ARROW_ROI_TOP_FRAC * imgH).toInt().coerceIn(0, imgH - 1)
+            val ay1 = (ARROW_ROI_BOTTOM_FRAC * imgH).toInt().coerceIn(ay0 + 1, imgH)
 
             var greenPx = 0
             var totalRoiPx = 0
             if (!isBlackFrame) {
-                for (y in y0 until y1) {
+                for (y in ay0 until ay1) {
                     val rowBase = y * rowStride
-                    for (x in x0 until x1) {
+                    for (x in ax0 until ax1) {
                         val off = rowBase + x * pixelStride
                         if (off >= 0 && off + 2 < bufLimit) {
                             val r = buf.get(off).toInt() and 0xFF
@@ -168,21 +346,217 @@ class AutomationController(
                     }
                 }
             } else {
-                totalRoiPx = (x1 - x0) * (y1 - y0)
+                totalRoiPx = (ax1 - ax0) * (ay1 - ay0)
             }
 
             val minRequiredPx = max(GREEN_MIN_PIXELS, (totalRoiPx * GREEN_MIN_RATIO).toInt())
             val greenRatio = if (totalRoiPx > 0) greenPx.toFloat() / totalRoiPx.toFloat() else 0f
             val greenArrowVisible = !isBlackFrame && totalRoiPx > 0 && greenPx >= minRequiredPx
-            val checkMs = SystemClock.elapsedRealtime() - t0
 
+            if (isBlackFrame || imgW < imgH) {
+                val checkMs = SystemClock.elapsedRealtime() - t0
+                return GreenArrowRoiResult(
+                    greenArrowVisible = greenArrowVisible,
+                    greenPx = greenPx,
+                    totalRoiPx = totalRoiPx,
+                    greenRatio = greenRatio,
+                    minRequiredPx = minRequiredPx,
+                    isBlackFrame = isBlackFrame,
+                    checkMs = checkMs
+                )
+            }
+
+            // 3) Detecção leve da caixa "Retornar aqui" / "Retornar na cidade" (duas faixas horizontais)
+            fun evalRetornarBand(topFrac: Float, bottomFrac: Float): Triple<Int, Float, Float> {
+                val rx0 = (RETORNAR_ROI_LEFT_FRAC * imgW).toInt().coerceIn(0, imgW - 1)
+                val rx1 = (RETORNAR_ROI_RIGHT_FRAC * imgW).toInt().coerceIn(rx0 + 1, imgW)
+                val ry0 = (topFrac * imgH).toInt().coerceIn(0, imgH - 1)
+                val ry1 = (bottomFrac * imgH).toInt().coerceIn(ry0 + 1, imgH)
+                var valid = 0
+                var slate = 0
+                var brightText = 0
+                for (y in ry0 until ry1) {
+                    val rowBase = y * rowStride
+                    for (x in rx0 until rx1) {
+                        if (isCoveredByHud(x, y)) continue
+                        val off = rowBase + x * pixelStride
+                        if (off >= 0 && off + 2 < bufLimit) {
+                            val r = buf.get(off).toInt() and 0xFF
+                            val g = buf.get(off + 1).toInt() and 0xFF
+                            val b = buf.get(off + 2).toInt() and 0xFF
+                            val maxC = max(r, max(g, b))
+                            val minC = min(r, min(g, b))
+                            val sat = maxC - minC
+                            valid++
+                            if (r in 28..85 && g in 30..88 && b in 24..82 && sat <= 18) {
+                                slate++
+                            } else if (r >= 130 && g >= 130 && b >= 120 && sat <= 28) {
+                                brightText++
+                            }
+                        }
+                    }
+                }
+                if (valid <= 0) return Triple(0, 0f, 0f)
+                return Triple(valid, slate.toFloat() / valid.toFloat(), brightText.toFloat() / valid.toFloat())
+            }
+
+            val (b1Valid, b1Slate, b1Text) = evalRetornarBand(RETORNAR_BAND1_TOP_FRAC, RETORNAR_BAND1_BOTTOM_FRAC)
+            val (b2Valid, b2Slate, b2Text) = evalRetornarBand(RETORNAR_BAND2_TOP_FRAC, RETORNAR_BAND2_BOTTOM_FRAC)
+            val b1Match = b1Valid >= 80 && b1Slate >= RETORNAR_MIN_SLATE_RATIO &&
+                b1Text in RETORNAR_MIN_TEXT_RATIO..RETORNAR_MAX_TEXT_RATIO
+            val b2Match = b2Valid >= 80 && b2Slate >= RETORNAR_MIN_SLATE_RATIO &&
+                b2Text in RETORNAR_MIN_TEXT_RATIO..RETORNAR_MAX_TEXT_RATIO
+            val retornarVisible = when {
+                b1Valid >= 80 && b2Valid >= 80 -> b1Match && b2Match
+                b1Valid >= 80 -> b1Match && b1Slate >= 0.58f
+                b2Valid >= 80 -> b2Match && b2Slate >= 0.58f
+                else -> false
+            }
+            val avgSlate = if (b1Valid + b2Valid > 0) {
+                (b1Slate * b1Valid + b2Slate * b2Valid) / (b1Valid + b2Valid)
+            } else 0f
+            val avgText = if (b1Valid + b2Valid > 0) {
+                (b1Text * b1Valid + b2Text * b2Valid) / (b1Valid + b2Valid)
+            } else 0f
+
+            // 4) Detecção leve de aglomerado de mobs/elites no centro comparada ao terreno lateral
+            fun sampleTerrainPatch(x0Frac: Float, x1Frac: Float): IntArray {
+                val px0 = (x0Frac * imgW).toInt().coerceIn(0, imgW - 1)
+                val px1 = (x1Frac * imgW).toInt().coerceIn(px0 + 1, imgW)
+                val py0 = (BG_PATCH_Y0 * imgH).toInt().coerceIn(0, imgH - 1)
+                val py1 = (BG_PATCH_Y1 * imgH).toInt().coerceIn(py0 + 1, imgH)
+                var sumR = 0L
+                var sumG = 0L
+                var sumB = 0L
+                var sumLuma = 0L
+                var sumLumaSq = 0L
+                var cnt = 0
+                var y = py0
+                while (y < py1) {
+                    val rowBase = y * rowStride
+                    var x = px0
+                    while (x < px1) {
+                        if (!isCoveredByHud(x, y)) {
+                            val off = rowBase + x * pixelStride
+                            if (off >= 0 && off + 2 < bufLimit) {
+                                val r = buf.get(off).toInt() and 0xFF
+                                val g = buf.get(off + 1).toInt() and 0xFF
+                                val b = buf.get(off + 2).toInt() and 0xFF
+                                val luma = (r * 77 + g * 150 + b * 29) shr 8
+                                sumR += r
+                                sumG += g
+                                sumB += b
+                                sumLuma += luma
+                                sumLumaSq += (luma * luma).toLong()
+                                cnt++
+                            }
+                        }
+                        x += 3
+                    }
+                    y += 3
+                }
+                if (cnt <= 0) return intArrayOf(128, 110, 80, Int.MAX_VALUE, 0)
+                val meanL = (sumLuma / cnt).toInt()
+                val variance = ((sumLumaSq / cnt) - (meanL.toLong() * meanL.toLong())).toInt().coerceAtLeast(0)
+                return intArrayOf((sumR / cnt).toInt(), (sumG / cnt).toInt(), (sumB / cnt).toInt(), variance, cnt)
+            }
+
+            val patchL = sampleTerrainPatch(BG_LEFT_PATCH_X0, BG_LEFT_PATCH_X1)
+            val patchR = sampleTerrainPatch(BG_RIGHT_PATCH_X0, BG_RIGHT_PATCH_X1)
+            val bgR: Int
+            val bgG: Int
+            val bgB: Int
+            if (patchL[4] >= 30 && patchR[4] >= 30 && abs(patchL[3] - patchR[3]) < 120) {
+                bgR = (patchL[0] + patchR[0]) shr 1
+                bgG = (patchL[1] + patchR[1]) shr 1
+                bgB = (patchL[2] + patchR[2]) shr 1
+            } else if (patchL[3] <= patchR[3]) {
+                bgR = patchL[0]; bgG = patchL[1]; bgB = patchL[2]
+            } else {
+                bgR = patchR[0]; bgG = patchR[1]; bgB = patchR[2]
+            }
+
+            val sx0 = (SWARM_ROI_LEFT_FRAC * imgW).toInt().coerceIn(0, imgW - 3)
+            val sx1 = (SWARM_ROI_RIGHT_FRAC * imgW).toInt().coerceIn(sx0 + 1, imgW - 2)
+            val sy0 = (SWARM_ROI_TOP_FRAC * imgH).toInt().coerceIn(0, imgH - 3)
+            val sy1 = (SWARM_ROI_BOTTOM_FRAC * imgH).toInt().coerceIn(sy0 + 1, imgH - 2)
+            val cx0 = (PLAYER_CORE_LEFT_FRAC * imgW).toInt()
+            val cx1 = (PLAYER_CORE_RIGHT_FRAC * imgW).toInt()
+            val cy0 = (PLAYER_CORE_TOP_FRAC * imgH).toInt()
+            val cy1 = (PLAYER_CORE_BOTTOM_FRAC * imgH).toInt()
+            val midX = (sx0 + sx1) shr 1
+            val midY = (sy0 + sy1) shr 1
+
+            val qHits = IntArray(4)
+            val qTot = IntArray(4)
+            var y = sy0
+            while (y < sy1) {
+                val rowBase = y * rowStride
+                val nextRowBase = (y + 2) * rowStride
+                var x = sx0
+                while (x < sx1) {
+                    val inPlayerCore = x in cx0..cx1 && y in cy0..cy1
+                    if (!inPlayerCore && !isCoveredByHud(x, y)) {
+                        val off = rowBase + x * pixelStride
+                        val offRight = rowBase + (x + 2) * pixelStride
+                        val offDown = nextRowBase + x * pixelStride
+                        if (off >= 0 && offDown + 2 < bufLimit && offRight + 2 < bufLimit) {
+                            val r = buf.get(off).toInt() and 0xFF
+                            val g = buf.get(off + 1).toInt() and 0xFF
+                            val b = buf.get(off + 2).toInt() and 0xFF
+                            val gRight = buf.get(offRight + 1).toInt() and 0xFF
+                            val gDown = buf.get(offDown + 1).toInt() and 0xFF
+
+                            val qIdx = (if (x < midX) 0 else 1) + (if (y < midY) 0 else 2)
+                            qTot[qIdx]++
+                            val colorDiff = abs(r - bgR) + abs(g - bgG) + abs(b - bgB)
+                            val edgeGrad = abs(gRight - g) + abs(gDown - g)
+                            if (colorDiff > 58 || edgeGrad > 42) {
+                                qHits[qIdx]++
+                            }
+                        }
+                    }
+                    x += 2
+                }
+                y += 2
+            }
+
+            val totalSwarmSamples = qTot[0] + qTot[1] + qTot[2] + qTot[3]
+            val totalSwarmHits = qHits[0] + qHits[1] + qHits[2] + qHits[3]
+            val swarmRatio = if (totalSwarmSamples > 0) {
+                totalSwarmHits.toFloat() / totalSwarmSamples.toFloat()
+            } else 0f
+
+            var enterQuads = 0
+            var keepQuads = 0
+            for (qi in 0..3) {
+                if (qTot[qi] >= 12) {
+                    val qr = qHits[qi].toFloat() / qTot[qi].toFloat()
+                    if (qr >= SWARM_ENTER_QUAD_RATIO) enterQuads++
+                    if (qr >= SWARM_KEEP_QUAD_RATIO) keepQuads++
+                }
+            }
+            val swarmEnter = totalSwarmSamples >= 80 &&
+                swarmRatio >= SWARM_ENTER_TOTAL_RATIO &&
+                enterQuads >= SWARM_ENTER_MIN_QUADRANTS
+            val swarmKeep = totalSwarmSamples >= 80 &&
+                (swarmRatio >= SWARM_KEEP_TOTAL_RATIO || keepQuads >= SWARM_KEEP_MIN_QUADRANTS)
+
+            val checkMs = SystemClock.elapsedRealtime() - t0
             return GreenArrowRoiResult(
                 greenArrowVisible = greenArrowVisible,
                 greenPx = greenPx,
                 totalRoiPx = totalRoiPx,
                 greenRatio = greenRatio,
                 minRequiredPx = minRequiredPx,
-                isBlackFrame = isBlackFrame,
+                isBlackFrame = false,
+                retornarAquiVisible = retornarVisible,
+                retornarSlateRatio = avgSlate,
+                retornarTextRatio = avgText,
+                mobSwarmEnter = swarmEnter,
+                mobSwarmKeep = swarmKeep,
+                mobSwarmRatio = swarmRatio,
+                mobSwarmActiveQuadrants = max(enterQuads, keepQuads),
                 checkMs = checkMs
             )
         }
@@ -212,13 +586,46 @@ class AutomationController(
     var tapDurationMs: Long = 2150L
         private set
 
+    @Volatile
+    var arrowTimeoutSec: Int = (prefs?.getInt(PREF_KEY_ARROW_TIMEOUT_SEC, DEFAULT_ARROW_TIMEOUT_SEC)
+        ?: DEFAULT_ARROW_TIMEOUT_SEC).coerceIn(MIN_ARROW_TIMEOUT_SEC, MAX_ARROW_TIMEOUT_SEC)
+        private set
+
     private var thresholdIdx = 0
 
-    // Estado interno da máquina de estados por ciclo de botões (Alvo -> Seta Verde)
+    // 1) Estado de prioridade máxima: Morte / Revive ("Retornar aqui" -> Fúria -> Lâmina -> Montaria)
+    @Volatile
+    private var reviveStep: ReviveStep = ReviveStep.NONE
+    private var reviveDetectStreak: Int = 0
+    private var reviveStepDeadlineMs: Long = 0L
+    private var reviveRespawnClearStreak: Int = 0
+    private var reviveTapSentAtMs: Long = 0L
+    private var reviveTapRetries: Int = 0
+
+    // 2) Estado de prioridade intermediária: Combate em aglomerado (hold renovável na "espada")
+    @Volatile
+    private var swarmHoldState: SwarmHoldState = SwarmHoldState.IDLE
+    private var swarmEnterStreak: Int = 0
+    private var swarmExitClearStreak: Int = 0
+
+    @Volatile
+    private var swordHoldInFlight: Boolean = false
+
+    @Volatile
+    private var swordHoldKeepAlive: Boolean = false
+
+    @Volatile
+    private var swordHoldHeartbeatAtMs: Long = 0L
+
+    private var activeSwordX: Float = -1f
+    private var activeSwordY: Float = -1f
+
+    // 3) Estado normal: Ciclo de botões (Alvo -> Seta Verde)
     @Volatile
     private var targetState: TargetAttackState = TargetAttackState.CLICK_TARGET_BTN
 
     private var waitArrowDeadlineMs: Long = 0L
+    private var waitArrowGoneStartedAtMs: Long = 0L
     private var arrowGoneStreak: Int = 0
     private var arrowAppearFailures: Int = 0
     private var nextCameraSwipeLeft: Boolean = true
@@ -243,12 +650,18 @@ class AutomationController(
     var lastTapSummary: String = "--"
         private set
 
-    fun currentTargetStateName(): String = targetState.name
+    fun currentTargetStateName(): String {
+        return when {
+            reviveStep != ReviveStep.NONE -> "REV:${reviveStep.name}"
+            swarmHoldState != SwarmHoldState.IDLE -> "SWARM:${swarmHoldState.name}"
+            else -> targetState.name
+        }
+    }
 
     /**
-     * Indica ao loop de captura se o ciclo deve aguardar:
-     *  - Enquanto houver gesto curto ou swipe em execução, ou
-     *  - Durante a janela curta (~600ms) após CAMERA_SWIPE para a câmera assentar.
+     * Indica ao loop de captura se o frame atual deve aguardar conclusão de um toque curto ou swipe.
+     * Importante: NÃO pula captura durante o hold renovável da espada, permitindo monitorar "Retornar aqui"
+     * e o fim do aglomerado em tempo real.
      */
     @Synchronized
     fun shouldSkipInferenceNow(): Boolean {
@@ -264,7 +677,7 @@ class AutomationController(
                 return true
             }
         }
-        return now < cameraSettleUntilMs
+        return false
     }
 
     @Synchronized
@@ -286,7 +699,9 @@ class AutomationController(
     private fun setModeInternal(newMode: AutoMode, reason: String) {
         val prevMode = mode
         mode = newMode
-        if (prevMode == AutoMode.LIVE_SINGLE_TAP || newMode != AutoMode.LIVE_SINGLE_TAP) {
+        if (prevMode != newMode || prevMode == AutoMode.LIVE_SINGLE_TAP || newMode != AutoMode.LIVE_SINGLE_TAP) {
+            interruptSwordHoldImmediate(reason)
+            resetReviveStateMachine(logAbort = prevMode == AutoMode.LIVE_SINGLE_TAP && reviveStep != ReviveStep.NONE, reason = reason)
             resetTargetStateMachine()
         }
         cameraSettleUntilMs = 0L
@@ -294,7 +709,7 @@ class AutomationController(
             Log.i(
                 TAG,
                 "[AUTO] mode=${newMode.name} action=MODE_CHANGE reason=$reason " +
-                    "state=${targetState.name} a11y=${PocAccessibilityService.isActive()}"
+                    "state=${targetState.name} arrowTimeoutSec=$arrowTimeoutSec a11y=${PocAccessibilityService.isActive()}"
             )
         }
     }
@@ -302,8 +717,68 @@ class AutomationController(
     private fun resetTargetStateMachine() {
         targetState = TargetAttackState.CLICK_TARGET_BTN
         waitArrowDeadlineMs = 0L
+        waitArrowGoneStartedAtMs = 0L
         arrowGoneStreak = 0
         arrowAppearFailures = 0
+    }
+
+    private fun resetReviveStateMachine(logAbort: Boolean = false, reason: String = "RESET") {
+        if (logAbort && reviveStep != ReviveStep.NONE) {
+            Log.i(TAG, "[AUTO] REVIVE_SEQ step=ABORTED prevStep=${reviveStep.name} reason=$reason")
+        }
+        reviveStep = ReviveStep.NONE
+        reviveDetectStreak = 0
+        reviveStepDeadlineMs = 0L
+        reviveRespawnClearStreak = 0
+        reviveTapSentAtMs = 0L
+        reviveTapRetries = 0
+    }
+
+    private fun interruptSwordHoldImmediate(reason: String) {
+        val wasActive = swarmHoldState != SwarmHoldState.IDLE || swordHoldInFlight || swordHoldKeepAlive
+        swordHoldKeepAlive = false
+        swarmEnterStreak = 0
+        swarmExitClearStreak = 0
+        PocAccessibilityService.instance?.requestStopContinuousHold(reason)
+        if (wasActive) {
+            val nextState = if (swordHoldInFlight) SwarmHoldState.RELEASING else SwarmHoldState.IDLE
+            if (mode != AutoMode.LIVE_SINGLE_TAP) {
+                swarmHoldState = SwarmHoldState.IDLE
+            } else {
+                swarmHoldState = nextState
+            }
+            Log.i(TAG, "[AUTO] MOB_SWARM_HOLD state=STOPPED reason=$reason inFlight=$swordHoldInFlight")
+        } else {
+            swarmHoldState = SwarmHoldState.IDLE
+        }
+    }
+
+    @Synchronized
+    fun cycleArrowTimeoutSec(): Int {
+        val next = if (arrowTimeoutSec >= MAX_ARROW_TIMEOUT_SEC) {
+            MIN_ARROW_TIMEOUT_SEC
+        } else {
+            arrowTimeoutSec + 1
+        }
+        return setArrowTimeoutSec(next, "HUD_CYCLE")
+    }
+
+    @Synchronized
+    fun setArrowTimeoutSec(newSec: Int, source: String = "CONFIG"): Int {
+        val clamped = newSec.coerceIn(MIN_ARROW_TIMEOUT_SEC, MAX_ARROW_TIMEOUT_SEC)
+        arrowTimeoutSec = clamped
+        prefs?.edit()?.putInt(PREF_KEY_ARROW_TIMEOUT_SEC, clamped)?.apply()
+        if (mode == AutoMode.LIVE_SINGLE_TAP &&
+            targetState == TargetAttackState.WAIT_ARROW_GONE &&
+            waitArrowGoneStartedAtMs > 0L
+        ) {
+            waitArrowGoneStartedAtMs = SystemClock.elapsedRealtime()
+        }
+        Log.i(
+            TAG,
+            "[AUTO] mode=${mode.name} action=CONFIG reason=ARROW_TIMEOUT_${clamped}S source=$source state=${targetState.name}"
+        )
+        return clamped
     }
 
     @Synchronized
@@ -328,6 +803,34 @@ class AutomationController(
         return tapDurationMs
     }
 
+    /**
+     * Escolhe o primeiro candidato dentro da área útil do botão que NÃO esteja coberto pelo safeOverlay do HUD.
+     */
+    private fun resolveSafeTapPoint(
+        screenW: Int,
+        screenH: Int,
+        overlayBoundsOnScreen: RectF,
+        candidates: Array<Pair<Float, Float>>
+    ): Pair<Float, Float>? {
+        val tapGuardRect = if (!overlayBoundsOnScreen.isEmpty) {
+            RectF(
+                overlayBoundsOnScreen.left - TAP_OVERLAY_PADDING_PX,
+                overlayBoundsOnScreen.top - TAP_OVERLAY_PADDING_PX,
+                overlayBoundsOnScreen.right + TAP_OVERLAY_PADDING_PX,
+                overlayBoundsOnScreen.bottom + TAP_OVERLAY_PADDING_PX
+            )
+        } else null
+
+        for ((fx, fy) in candidates) {
+            val px = fx * screenW
+            val py = fy * screenH
+            if (tapGuardRect == null || !tapGuardRect.contains(px, py)) {
+                return px to py
+            }
+        }
+        return null
+    }
+
     @Synchronized
     fun evaluateTargetCycle(
         roi: GreenArrowRoiResult,
@@ -340,6 +843,8 @@ class AutomationController(
         val a11yActive = a11y != null
 
         if (currentMode == AutoMode.OFF) {
+            interruptSwordHoldImmediate("MODE_OFF")
+            resetReviveStateMachine()
             resetTargetStateMachine()
             cameraSettleUntilMs = 0L
             return AutoDecision(
@@ -353,30 +858,44 @@ class AutomationController(
             )
         }
 
-        val targetBtnX = TARGET_BTN_X_FRAC * screenW
-        val targetBtnY = TARGET_BTN_Y_FRAC * screenH
-        val attackArrowX = ATTACK_ARROW_X_FRAC * screenW
-        val attackArrowY = ATTACK_ARROW_Y_FRAC * screenH
-
-        if (roi.isBlackFrame) {
-            logTargetMode(targetState, roi, "action=SKIP reason=BLACK_FRAME")
-            return AutoDecision(
-                mode = currentMode,
-                action = "SKIP",
-                reason = "BLACK_FRAME",
-                crosshairState = CrosshairState.HIDDEN,
-                tapCount = tapCount,
-                lastTapSummary = lastTapSummary,
-                a11yActive = a11yActive
-            )
-        }
-
-        // Modo DRY_RUN: não dispara toques; posiciona a mira no ponto ativo (Alvo ou Seta) para auditoria visual
+        // Modo DRY_RUN: pré-visualiza o ponto prioritário sem executar toques reais
         if (currentMode == AutoMode.DRY_RUN) {
+            interruptSwordHoldImmediate("DRY_RUN")
+            resetReviveStateMachine()
             resetTargetStateMachine()
-            val previewX = if (roi.greenArrowVisible) attackArrowX else targetBtnX
-            val previewY = if (roi.greenArrowVisible) attackArrowY else targetBtnY
-            val dryReason = if (roi.greenArrowVisible) "DRY_ARROW_VISIBLE" else "DRY_TARGET_BTN"
+            if (roi.isBlackFrame) {
+                return AutoDecision(
+                    mode = currentMode,
+                    action = "SKIP",
+                    reason = "BLACK_FRAME",
+                    crosshairState = CrosshairState.HIDDEN,
+                    tapCount = tapCount,
+                    lastTapSummary = lastTapSummary,
+                    a11yActive = a11yActive
+                )
+            }
+            val (previewX, previewY, dryReason) = when {
+                roi.retornarAquiVisible -> Triple(
+                    RETORNAR_AQUI_X_FRAC * screenW,
+                    RETORNAR_AQUI_Y_FRAC * screenH,
+                    "DRY_RETORNAR_AQUI"
+                )
+                roi.mobSwarmEnter -> Triple(
+                    SWORD_BTN_X_FRAC * screenW,
+                    SWORD_BTN_Y_FRAC * screenH,
+                    "DRY_MOB_SWARM_ESPADA"
+                )
+                roi.greenArrowVisible -> Triple(
+                    ATTACK_ARROW_X_FRAC * screenW,
+                    ATTACK_ARROW_Y_FRAC * screenH,
+                    "DRY_ARROW_VISIBLE"
+                )
+                else -> Triple(
+                    TARGET_BTN_X_FRAC * screenW,
+                    TARGET_BTN_Y_FRAC * screenH,
+                    "DRY_TARGET_BTN"
+                )
+            }
             lastTapSummary = "DRY(${previewX.toInt()},${previewY.toInt()})"
             logTargetMode(targetState, roi, "mode=DRY_RUN reason=$dryReason")
             return AutoDecision(
@@ -386,7 +905,7 @@ class AutomationController(
                 crosshairState = CrosshairState.LOCKED_DRY,
                 targetX = previewX,
                 targetY = previewY,
-                targetConf = roi.greenRatio,
+                targetConf = if (roi.mobSwarmEnter) roi.mobSwarmRatio else roi.greenRatio,
                 tapCount = tapCount,
                 lastTapSummary = lastTapSummary,
                 a11yActive = a11yActive
@@ -395,6 +914,8 @@ class AutomationController(
 
         // Modo LIVE_SINGLE_TAP: exige Acessibilidade ativa
         if (a11y == null) {
+            interruptSwordHoldImmediate("A11Y_INACTIVE")
+            resetReviveStateMachine()
             resetTargetStateMachine()
             cameraSettleUntilMs = 0L
             logTargetMode(targetState, roi, "action=SKIP reason=ACCESSIBILITY_INACTIVE")
@@ -403,8 +924,8 @@ class AutomationController(
                 action = "SKIP",
                 reason = "ACCESSIBILITY_INACTIVE",
                 crosshairState = CrosshairState.BLOCKED_NO_A11Y,
-                targetX = targetBtnX,
-                targetY = targetBtnY,
+                targetX = TARGET_BTN_X_FRAC * screenW,
+                targetY = TARGET_BTN_Y_FRAC * screenH,
                 targetConf = roi.greenRatio,
                 tapCount = tapCount,
                 lastTapSummary = lastTapSummary,
@@ -412,26 +933,142 @@ class AutomationController(
             )
         }
 
+        // Pontos calibrados para paisagem; se o aparelho sair p/ retrato, encerra hold e pausa toques
+        if (screenW < screenH) {
+            interruptSwordHoldImmediate("WAIT_LANDSCAPE")
+            logTargetMode(targetState, roi, "action=SKIP reason=WAIT_LANDSCAPE")
+            return AutoDecision(
+                mode = currentMode,
+                action = "SKIP",
+                reason = "WAIT_LANDSCAPE",
+                crosshairState = CrosshairState.HIDDEN,
+                targetConf = roi.greenRatio,
+                tapCount = tapCount,
+                lastTapSummary = lastTapSummary,
+                a11yActive = true
+            )
+        }
+
         val now = SystemClock.elapsedRealtime()
-        if (gestureInFlight) {
-            val started = gestureStartedAtMs
-            if (started > 0L && (now - started) > MAX_GESTURE_IN_FLIGHT_SAFETY_MS) {
-                Log.w(TAG, "[AUTO] Timeout defensivo em evaluateTargetCycle; liberando gestureInFlight.")
-                gestureInFlight = false
-                gestureStartedAtMs = 0L
+        checkWatchdogs(now, a11y)
+
+        // Se não estivermos aguardando tela de carregamento pós-revive e o frame estiver preto, apenas aguarda
+        if (roi.isBlackFrame && reviveStep != ReviveStep.WAIT_RESPAWN_LOAD) {
+            interruptSwordHoldImmediate("BLACK_FRAME")
+            logTargetMode(targetState, roi, "action=SKIP reason=BLACK_FRAME")
+            return AutoDecision(
+                mode = currentMode,
+                action = "SKIP",
+                reason = "BLACK_FRAME",
+                crosshairState = CrosshairState.HIDDEN,
+                tapCount = tapCount,
+                lastTapSummary = lastTapSummary,
+                a11yActive = true
+            )
+        }
+
+        // ==================== PRIORIDADE 1: MORTE / REVIVE ("Retornar aqui") ====================
+        if (reviveStep == ReviveStep.NONE) {
+            if (roi.retornarAquiVisible) {
+                reviveDetectStreak += 1
+                if (reviveDetectStreak >= REVIVE_DETECT_DEBOUNCE_READINGS) {
+                    // Interrompe imediatamente ciclo normal e qualquer hold da espada
+                    if (swarmHoldState != SwarmHoldState.IDLE || swordHoldInFlight || swordHoldKeepAlive) {
+                        swordHoldKeepAlive = false
+                        swarmEnterStreak = 0
+                        swarmExitClearStreak = 0
+                        swarmHoldState = SwarmHoldState.IDLE
+                        a11y.requestStopContinuousHold("DEATH_DETECTED")
+                        Log.i(TAG, "[AUTO] MOB_SWARM_HOLD state=INTERRUPTED_BY_DEATH")
+                    }
+                    resetTargetStateMachine()
+                    cameraSettleUntilMs = 0L
+
+                    reviveDetectStreak = 0
+                    reviveTapRetries = 0
+                    reviveRespawnClearStreak = 0
+                    reviveStep = ReviveStep.WAIT_5000MS_BEFORE_TAP
+                    reviveStepDeadlineMs = now + REVIVE_PRE_TAP_WAIT_MS
+                    Log.i(
+                        TAG,
+                        "[AUTO] REVIVE_SEQ step=DETECTED_WAIT_5000MS " +
+                            "slate=${"%.2f".format(roi.retornarSlateRatio)} text=${"%.2f".format(roi.retornarTextRatio)}"
+                    )
+                    return AutoDecision(
+                        mode = currentMode,
+                        action = "SKIP",
+                        reason = "REVIVE_WAIT_5000MS",
+                        crosshairState = CrosshairState.PENDING_LOCK,
+                        targetX = RETORNAR_AQUI_X_FRAC * screenW,
+                        targetY = RETORNAR_AQUI_Y_FRAC * screenH,
+                        targetConf = roi.retornarSlateRatio,
+                        tapCount = tapCount,
+                        lastTapSummary = lastTapSummary,
+                        a11yActive = true
+                    )
+                } else {
+                    // No 1º frame suspeito de "Retornar aqui", evita iniciar novos cliques até confirmar no próximo tick
+                    Log.i(
+                        TAG,
+                        "[AUTO] REVIVE_SEQ step=CONFIRM_DETECT_${reviveDetectStreak}_OF_$REVIVE_DETECT_DEBOUNCE_READINGS " +
+                            "slate=${"%.2f".format(roi.retornarSlateRatio)}"
+                    )
+                    return AutoDecision(
+                        mode = currentMode,
+                        action = "SKIP",
+                        reason = "REVIVE_CONFIRM_${reviveDetectStreak}",
+                        crosshairState = CrosshairState.HIDDEN,
+                        tapCount = tapCount,
+                        lastTapSummary = lastTapSummary,
+                        a11yActive = true
+                    )
+                }
             } else {
-                logTargetMode(targetState, roi, "action=SKIP reason=GESTURE_IN_FLIGHT")
-                return AutoDecision(
-                    mode = currentMode,
-                    action = "SKIP",
-                    reason = "GESTURE_IN_FLIGHT",
-                    crosshairState = CrosshairState.HIDDEN,
-                    targetConf = roi.greenRatio,
-                    tapCount = tapCount,
-                    lastTapSummary = lastTapSummary,
-                    a11yActive = true
-                )
+                reviveDetectStreak = 0
             }
+        }
+
+        if (reviveStep != ReviveStep.NONE) {
+            return evaluateReviveSequence(
+                currentMode = currentMode,
+                a11y = a11y,
+                roi = roi,
+                now = now,
+                screenW = screenW,
+                screenH = screenH,
+                overlayBoundsOnScreen = overlayBoundsOnScreen
+            )
+        }
+
+        // ==================== PRIORIDADE 2: COMBATE EM AGLOMERADO (HOLD NA ESPADA) ====================
+        if (swarmHoldState != SwarmHoldState.IDLE || roi.mobSwarmEnter || swarmEnterStreak > 0) {
+            val swarmDecision = evaluateMobSwarmHold(
+                currentMode = currentMode,
+                a11y = a11y,
+                roi = roi,
+                now = now,
+                screenW = screenW,
+                screenH = screenH,
+                overlayBoundsOnScreen = overlayBoundsOnScreen
+            )
+            if (swarmDecision != null) {
+                return swarmDecision
+            }
+        }
+
+        // ==================== PRIORIDADE 3: CICLO NORMAL (ALVO -> SETA VERDE) ====================
+        if (gestureInFlight || swordHoldInFlight || a11y.isContinuousHoldRunning()) {
+            logTargetMode(targetState, roi, "action=SKIP reason=GESTURE_IN_FLIGHT")
+            return AutoDecision(
+                mode = currentMode,
+                action = "SKIP",
+                reason = "GESTURE_IN_FLIGHT",
+                crosshairState = CrosshairState.HIDDEN,
+                targetConf = roi.greenRatio,
+                tapCount = tapCount,
+                lastTapSummary = lastTapSummary,
+                a11yActive = true
+            )
         }
 
         if (now < cameraSettleUntilMs) {
@@ -449,20 +1086,10 @@ class AutomationController(
             )
         }
 
-        // Pontos foram calibrados em paisagem; pausa toques caso o aparelho saia p/ tela em retrato
-        if (screenW < screenH) {
-            logTargetMode(targetState, roi, "action=SKIP reason=WAIT_LANDSCAPE")
-            return AutoDecision(
-                mode = currentMode,
-                action = "SKIP",
-                reason = "WAIT_LANDSCAPE",
-                crosshairState = CrosshairState.HIDDEN,
-                targetConf = roi.greenRatio,
-                tapCount = tapCount,
-                lastTapSummary = lastTapSummary,
-                a11yActive = true
-            )
-        }
+        val attackArrowPreviewX = ATTACK_ARROW_X_FRAC * screenW
+        val attackArrowPreviewY = ATTACK_ARROW_Y_FRAC * screenH
+        val targetBtnPreviewX = TARGET_BTN_X_FRAC * screenW
+        val targetBtnPreviewY = TARGET_BTN_Y_FRAC * screenH
 
         return when (targetState) {
             TargetAttackState.CLICK_TARGET_BTN -> {
@@ -470,8 +1097,8 @@ class AutomationController(
                     currentMode = currentMode,
                     a11y = a11y,
                     roi = roi,
-                    targetBtnX = targetBtnX,
-                    targetBtnY = targetBtnY,
+                    screenW = screenW,
+                    screenH = screenH,
                     overlayBoundsOnScreen = overlayBoundsOnScreen
                 )
             }
@@ -489,8 +1116,8 @@ class AutomationController(
                         currentMode = currentMode,
                         a11y = a11y,
                         roi = roi,
-                        attackArrowX = attackArrowX,
-                        attackArrowY = attackArrowY,
+                        screenW = screenW,
+                        screenH = screenH,
                         overlayBoundsOnScreen = overlayBoundsOnScreen
                     )
                 } else if (now < waitArrowDeadlineMs) {
@@ -505,8 +1132,8 @@ class AutomationController(
                         action = "SKIP",
                         reason = "WAIT_ARROW_${remMs}MS",
                         crosshairState = CrosshairState.HIDDEN,
-                        targetX = attackArrowX,
-                        targetY = attackArrowY,
+                        targetX = attackArrowPreviewX,
+                        targetY = attackArrowPreviewY,
                         targetConf = roi.greenRatio,
                         tapCount = tapCount,
                         lastTapSummary = lastTapSummary,
@@ -542,8 +1169,8 @@ class AutomationController(
                         action = "SKIP",
                         reason = "ARROW_TIMEOUT_${failCount}_OF_$ARROW_FAILS_BEFORE_SWIPE",
                         crosshairState = CrosshairState.HIDDEN,
-                        targetX = targetBtnX,
-                        targetY = targetBtnY,
+                        targetX = targetBtnPreviewX,
+                        targetY = targetBtnPreviewY,
                         targetConf = roi.greenRatio,
                         tapCount = tapCount,
                         lastTapSummary = lastTapSummary,
@@ -557,8 +1184,8 @@ class AutomationController(
                     currentMode = currentMode,
                     a11y = a11y,
                     roi = roi,
-                    attackArrowX = attackArrowX,
-                    attackArrowY = attackArrowY,
+                    screenW = screenW,
+                    screenH = screenH,
                     overlayBoundsOnScreen = overlayBoundsOnScreen
                 )
             }
@@ -566,23 +1193,43 @@ class AutomationController(
             TargetAttackState.WAIT_ARROW_GONE -> {
                 if (roi.greenArrowVisible) {
                     arrowGoneStreak = 0
-                    logTargetMode(
-                        state = TargetAttackState.WAIT_ARROW_GONE,
-                        roi = roi,
-                        extra = "monitoring=ATTACKING"
-                    )
-                    AutoDecision(
-                        mode = currentMode,
-                        action = "SKIP",
-                        reason = "WAIT_ARROW_GONE",
-                        crosshairState = CrosshairState.HIDDEN,
-                        targetX = attackArrowX,
-                        targetY = attackArrowY,
-                        targetConf = roi.greenRatio,
-                        tapCount = tapCount,
-                        lastTapSummary = lastTapSummary,
-                        a11yActive = true
-                    )
+                    if (waitArrowGoneStartedAtMs <= 0L) {
+                        waitArrowGoneStartedAtMs = now
+                    }
+                    val timeoutSec = arrowTimeoutSec.coerceIn(MIN_ARROW_TIMEOUT_SEC, MAX_ARROW_TIMEOUT_SEC)
+                    val timeoutLimitMs = timeoutSec * 1000L
+                    val elapsedMs = (now - waitArrowGoneStartedAtMs).coerceAtLeast(0L)
+
+                    if (elapsedMs >= timeoutLimitMs) {
+                        executeArrowTimeoutRetry(
+                            currentMode = currentMode,
+                            a11y = a11y,
+                            roi = roi,
+                            screenW = screenW,
+                            screenH = screenH,
+                            timeoutSec = timeoutSec,
+                            elapsedMs = elapsedMs,
+                            overlayBoundsOnScreen = overlayBoundsOnScreen
+                        )
+                    } else {
+                        logTargetMode(
+                            state = TargetAttackState.WAIT_ARROW_GONE,
+                            roi = roi,
+                            extra = "monitoring=ATTACKING elapsedMs=$elapsedMs/${timeoutLimitMs}"
+                        )
+                        AutoDecision(
+                            mode = currentMode,
+                            action = "SKIP",
+                            reason = "WAIT_ARROW_GONE_${elapsedMs / 1000L}S_OF_${timeoutSec}S",
+                            crosshairState = CrosshairState.HIDDEN,
+                            targetX = attackArrowPreviewX,
+                            targetY = attackArrowPreviewY,
+                            targetConf = roi.greenRatio,
+                            tapCount = tapCount,
+                            lastTapSummary = lastTapSummary,
+                            a11yActive = true
+                        )
+                    }
                 } else {
                     arrowGoneStreak += 1
                     val streak = arrowGoneStreak
@@ -597,8 +1244,8 @@ class AutomationController(
                             action = "SKIP",
                             reason = "WAIT_ARROW_GONE_${streak}_OF_$ARROW_GONE_DEBOUNCE_READINGS",
                             crosshairState = CrosshairState.HIDDEN,
-                            targetX = attackArrowX,
-                            targetY = attackArrowY,
+                            targetX = attackArrowPreviewX,
+                            targetY = attackArrowPreviewY,
                             targetConf = roi.greenRatio,
                             tapCount = tapCount,
                             lastTapSummary = lastTapSummary,
@@ -610,6 +1257,7 @@ class AutomationController(
                             roi = roi,
                             extra = "goneStreak=$streak/$ARROW_GONE_DEBOUNCE_READINGS transition=CLICK_TARGET_BTN"
                         )
+                        waitArrowGoneStartedAtMs = 0L
                         arrowGoneStreak = 0
                         arrowAppearFailures = 0
                         targetState = TargetAttackState.CLICK_TARGET_BTN
@@ -617,8 +1265,8 @@ class AutomationController(
                             currentMode = currentMode,
                             a11y = a11y,
                             roi = roi,
-                            targetBtnX = targetBtnX,
-                            targetBtnY = targetBtnY,
+                            screenW = screenW,
+                            screenH = screenH,
                             overlayBoundsOnScreen = overlayBoundsOnScreen
                         )
                     }
@@ -627,15 +1275,1034 @@ class AutomationController(
         }
     }
 
+    private fun checkWatchdogs(now: Long, a11y: PocAccessibilityService) {
+        if (gestureInFlight && gestureStartedAtMs > 0L && (now - gestureStartedAtMs) > MAX_GESTURE_IN_FLIGHT_SAFETY_MS) {
+            Log.w(TAG, "[AUTO] Timeout defensivo em evaluateTargetCycle; liberando gestureInFlight.")
+            gestureInFlight = false
+            gestureStartedAtMs = 0L
+        }
+        if (swordHoldInFlight && swordHoldHeartbeatAtMs > 0L && (now - swordHoldHeartbeatAtMs) > MAX_GESTURE_IN_FLIGHT_SAFETY_MS) {
+            Log.w(TAG, "[AUTO] Watchdog do hold da espada atingido; forçando liberação segura.")
+            swordHoldKeepAlive = false
+            swordHoldInFlight = false
+            swordHoldHeartbeatAtMs = 0L
+            a11y.requestStopContinuousHold("WATCHDOG_TIMEOUT")
+        }
+    }
+
+    // ==================== LÓGICA DA SEQUÊNCIA DE REVIVE ====================
+    private fun evaluateReviveSequence(
+        currentMode: AutoMode,
+        a11y: PocAccessibilityService,
+        roi: GreenArrowRoiResult,
+        now: Long,
+        screenW: Int,
+        screenH: Int,
+        overlayBoundsOnScreen: RectF
+    ): AutoDecision {
+        // Caso o personagem morra novamente durante os buffs pós-revive, reinicia a sequência de 5000ms
+        val isPostReviveBuffPhase = reviveStep == ReviveStep.CLICK_FURIA ||
+            reviveStep == ReviveStep.WAIT_3000MS_AFTER_FURIA ||
+            reviveStep == ReviveStep.CLICK_LAMINA ||
+            reviveStep == ReviveStep.WAIT_3000MS_AFTER_LAMINA ||
+            reviveStep == ReviveStep.CLICK_MONTARIA ||
+            reviveStep == ReviveStep.WAIT_AFTER_MONTARIA ||
+            reviveStep == ReviveStep.CLICK_BUFF
+
+        if (isPostReviveBuffPhase) {
+            if (roi.retornarAquiVisible) {
+                reviveDetectStreak += 1
+                if (reviveDetectStreak >= REVIVE_DETECT_DEBOUNCE_READINGS) {
+                    reviveDetectStreak = 0
+                    reviveTapRetries = 0
+                    reviveRespawnClearStreak = 0
+                    reviveStep = ReviveStep.WAIT_5000MS_BEFORE_TAP
+                    reviveStepDeadlineMs = now + REVIVE_PRE_TAP_WAIT_MS
+                    Log.i(TAG, "[AUTO] REVIVE_SEQ step=RESTART_DEATH_DETECTED waitMs=$REVIVE_PRE_TAP_WAIT_MS")
+                }
+            } else {
+                reviveDetectStreak = 0
+            }
+        }
+
+        // Qualquer gesto ainda em voo (ex.: cauda final de 40ms do hold da espada) conclui antes do próximo clique
+        val busyWithGesture = gestureInFlight || swordHoldInFlight || a11y.isContinuousHoldRunning()
+
+        return when (reviveStep) {
+            ReviveStep.WAIT_5000MS_BEFORE_TAP -> {
+                if (now < reviveStepDeadlineMs) {
+                    val remMs = (reviveStepDeadlineMs - now).coerceAtLeast(0L)
+                    Log.i(TAG, "[AUTO] REVIVE_SEQ step=WAIT_5000MS remMs=$remMs")
+                    AutoDecision(
+                        mode = currentMode,
+                        action = "SKIP",
+                        reason = "REVIVE_WAIT_${remMs}MS",
+                        crosshairState = CrosshairState.PENDING_LOCK,
+                        targetX = RETORNAR_AQUI_X_FRAC * screenW,
+                        targetY = RETORNAR_AQUI_Y_FRAC * screenH,
+                        targetConf = roi.retornarSlateRatio,
+                        tapCount = tapCount,
+                        lastTapSummary = lastTapSummary,
+                        a11yActive = true
+                    )
+                } else {
+                    reviveStep = ReviveStep.TAP_RETORNAR_AQUI
+                    executeReviveTapRetornar(currentMode, a11y, roi, now, screenW, screenH, overlayBoundsOnScreen, busyWithGesture)
+                }
+            }
+
+            ReviveStep.TAP_RETORNAR_AQUI -> {
+                executeReviveTapRetornar(currentMode, a11y, roi, now, screenW, screenH, overlayBoundsOnScreen, busyWithGesture)
+            }
+
+            ReviveStep.WAIT_RESPAWN_LOAD -> {
+                val sinceTapMs = (now - reviveTapSentAtMs).coerceAtLeast(0L)
+                // Se a caixa "Retornar aqui" permaneceu aberta após 1.8s (ex.: cooldown residual do servidor), toca novamente
+                if (!roi.isBlackFrame && roi.retornarAquiVisible) {
+                    reviveRespawnClearStreak = 0
+                    if (sinceTapMs >= REVIVE_RETRY_TAP_AFTER_MS && reviveTapRetries < REVIVE_MAX_TAP_RETRIES) {
+                        reviveTapRetries += 1
+                        reviveStep = ReviveStep.TAP_RETORNAR_AQUI
+                        Log.i(TAG, "[AUTO] REVIVE_SEQ step=RETRY_TAP_RETORNAR_AQUI attempt=$reviveTapRetries sinceTapMs=$sinceTapMs")
+                        return executeReviveTapRetornar(currentMode, a11y, roi, now, screenW, screenH, overlayBoundsOnScreen, busyWithGesture)
+                    }
+                } else if (!roi.isBlackFrame && sinceTapMs >= REVIVE_POST_TAP_MIN_SETTLE_MS) {
+                    reviveRespawnClearStreak += 1
+                } else {
+                    reviveRespawnClearStreak = 0
+                }
+
+                val loadReady = reviveRespawnClearStreak >= REVIVE_RESPAWN_CLEAR_READINGS ||
+                    (!roi.isBlackFrame && !roi.retornarAquiVisible && sinceTapMs >= REVIVE_MAX_LOAD_WAIT_MS)
+
+                if (loadReady) {
+                    reviveRespawnClearStreak = 0
+                    reviveStep = ReviveStep.CLICK_FURIA
+                    Log.i(TAG, "[AUTO] REVIVE_SEQ step=RESPAWN_READY sinceTapMs=$sinceTapMs next=CLICK_FURIA")
+                    dispatchReviveSkillTap(
+                        currentMode = currentMode,
+                        a11y = a11y,
+                        stepName = "CLICK_FURIA",
+                        summaryTag = "FURIA",
+                        candidates = SKILL_FURIA_CANDIDATES,
+                        fallbackPreview = SKILL_FURIA_X_FRAC to SKILL_FURIA_Y_FRAC,
+                        screenW = screenW,
+                        screenH = screenH,
+                        overlayBoundsOnScreen = overlayBoundsOnScreen,
+                        busyWithGesture = busyWithGesture
+                    ) { tapNow ->
+                        reviveStep = ReviveStep.WAIT_3000MS_AFTER_FURIA
+                        reviveStepDeadlineMs = tapNow + SHORT_TAP_DURATION_MS + REVIVE_SKILL_WAIT_MS
+                    }
+                } else {
+                    Log.i(
+                        TAG,
+                        "[AUTO] REVIVE_SEQ step=WAIT_RESPAWN_READY clearStreak=$reviveRespawnClearStreak/$REVIVE_RESPAWN_CLEAR_READINGS " +
+                            "black=${roi.isBlackFrame} retornarVisible=${roi.retornarAquiVisible} sinceTapMs=$sinceTapMs"
+                    )
+                    AutoDecision(
+                        mode = currentMode,
+                        action = "SKIP",
+                        reason = "REVIVE_LOADING_${reviveRespawnClearStreak}_OF_$REVIVE_RESPAWN_CLEAR_READINGS",
+                        crosshairState = CrosshairState.HIDDEN,
+                        tapCount = tapCount,
+                        lastTapSummary = lastTapSummary,
+                        a11yActive = true
+                    )
+                }
+            }
+
+            ReviveStep.CLICK_FURIA -> {
+                if (roi.isBlackFrame) {
+                    Log.i(TAG, "[AUTO] REVIVE_SEQ step=CLICK_FURIA_WAIT_LOAD black=true")
+                    return AutoDecision(
+                        mode = currentMode,
+                        action = "SKIP",
+                        reason = "REVIVE_LOAD_FURIA",
+                        crosshairState = CrosshairState.HIDDEN,
+                        tapCount = tapCount,
+                        lastTapSummary = lastTapSummary,
+                        a11yActive = true
+                    )
+                }
+                dispatchReviveSkillTap(
+                    currentMode = currentMode,
+                    a11y = a11y,
+                    stepName = "CLICK_FURIA",
+                    summaryTag = "FURIA",
+                    candidates = SKILL_FURIA_CANDIDATES,
+                    fallbackPreview = SKILL_FURIA_X_FRAC to SKILL_FURIA_Y_FRAC,
+                    screenW = screenW,
+                    screenH = screenH,
+                    overlayBoundsOnScreen = overlayBoundsOnScreen,
+                    busyWithGesture = busyWithGesture
+                ) { tapNow ->
+                    reviveStep = ReviveStep.WAIT_3000MS_AFTER_FURIA
+                    reviveStepDeadlineMs = tapNow + SHORT_TAP_DURATION_MS + REVIVE_SKILL_WAIT_MS
+                }
+            }
+
+            ReviveStep.WAIT_3000MS_AFTER_FURIA -> {
+                if (now < reviveStepDeadlineMs) {
+                    val remMs = (reviveStepDeadlineMs - now).coerceAtLeast(0L)
+                    Log.i(TAG, "[AUTO] REVIVE_SEQ step=WAIT_AFTER_FURIA_3000MS remMs=$remMs")
+                    AutoDecision(
+                        mode = currentMode,
+                        action = "SKIP",
+                        reason = "WAIT_FURIA_${remMs}MS",
+                        crosshairState = CrosshairState.PENDING_LOCK,
+                        targetX = SKILL_LAMINA_X_FRAC * screenW,
+                        targetY = SKILL_LAMINA_Y_FRAC * screenH,
+                        tapCount = tapCount,
+                        lastTapSummary = lastTapSummary,
+                        a11yActive = true
+                    )
+                } else {
+                    reviveStep = ReviveStep.CLICK_LAMINA
+                    dispatchReviveSkillTap(
+                        currentMode = currentMode,
+                        a11y = a11y,
+                        stepName = "CLICK_LAMINA",
+                        summaryTag = "LAMINA",
+                        candidates = SKILL_LAMINA_CANDIDATES,
+                        fallbackPreview = SKILL_LAMINA_X_FRAC to SKILL_LAMINA_Y_FRAC,
+                        screenW = screenW,
+                        screenH = screenH,
+                        overlayBoundsOnScreen = overlayBoundsOnScreen,
+                        busyWithGesture = busyWithGesture
+                    ) { tapNow ->
+                        reviveStep = ReviveStep.WAIT_3000MS_AFTER_LAMINA
+                        reviveStepDeadlineMs = tapNow + SHORT_TAP_DURATION_MS + REVIVE_SKILL_WAIT_MS
+                    }
+                }
+            }
+
+            ReviveStep.CLICK_LAMINA -> {
+                if (roi.isBlackFrame) {
+                    Log.i(TAG, "[AUTO] REVIVE_SEQ step=CLICK_LAMINA_WAIT_LOAD black=true")
+                    return AutoDecision(
+                        mode = currentMode,
+                        action = "SKIP",
+                        reason = "REVIVE_LOAD_LAMINA",
+                        crosshairState = CrosshairState.HIDDEN,
+                        tapCount = tapCount,
+                        lastTapSummary = lastTapSummary,
+                        a11yActive = true
+                    )
+                }
+                dispatchReviveSkillTap(
+                    currentMode = currentMode,
+                    a11y = a11y,
+                    stepName = "CLICK_LAMINA",
+                    summaryTag = "LAMINA",
+                    candidates = SKILL_LAMINA_CANDIDATES,
+                    fallbackPreview = SKILL_LAMINA_X_FRAC to SKILL_LAMINA_Y_FRAC,
+                    screenW = screenW,
+                    screenH = screenH,
+                    overlayBoundsOnScreen = overlayBoundsOnScreen,
+                    busyWithGesture = busyWithGesture
+                ) { tapNow ->
+                    reviveStep = ReviveStep.WAIT_3000MS_AFTER_LAMINA
+                    reviveStepDeadlineMs = tapNow + SHORT_TAP_DURATION_MS + REVIVE_SKILL_WAIT_MS
+                }
+            }
+
+            ReviveStep.WAIT_3000MS_AFTER_LAMINA -> {
+                if (now < reviveStepDeadlineMs) {
+                    val remMs = (reviveStepDeadlineMs - now).coerceAtLeast(0L)
+                    Log.i(TAG, "[AUTO] REVIVE_SEQ step=WAIT_AFTER_LAMINA_3000MS remMs=$remMs")
+                    AutoDecision(
+                        mode = currentMode,
+                        action = "SKIP",
+                        reason = "WAIT_LAMINA_${remMs}MS",
+                        crosshairState = CrosshairState.PENDING_LOCK,
+                        targetX = MOUNT_BTN_X_FRAC * screenW,
+                        targetY = MOUNT_BTN_Y_FRAC * screenH,
+                        tapCount = tapCount,
+                        lastTapSummary = lastTapSummary,
+                        a11yActive = true
+                    )
+                } else {
+                    reviveStep = ReviveStep.CLICK_MONTARIA
+                    dispatchReviveSkillTap(
+                        currentMode = currentMode,
+                        a11y = a11y,
+                        stepName = "CLICK_MONTARIA",
+                        summaryTag = "MONTARIA",
+                        candidates = MOUNT_BTN_CANDIDATES,
+                        fallbackPreview = MOUNT_BTN_X_FRAC to MOUNT_BTN_Y_FRAC,
+                        screenW = screenW,
+                        screenH = screenH,
+                        overlayBoundsOnScreen = overlayBoundsOnScreen,
+                        busyWithGesture = busyWithGesture,
+                        waitAfterMs = REVIVE_AFTER_MOUNT_WAIT_MS
+                    ) { tapNow ->
+                        reviveStep = ReviveStep.WAIT_AFTER_MONTARIA
+                        reviveStepDeadlineMs = tapNow + SHORT_TAP_DURATION_MS + REVIVE_AFTER_MOUNT_WAIT_MS
+                    }
+                }
+            }
+
+            ReviveStep.CLICK_MONTARIA -> {
+                if (roi.isBlackFrame) {
+                    Log.i(TAG, "[AUTO] REVIVE_SEQ step=CLICK_MONTARIA_WAIT_LOAD black=true")
+                    return AutoDecision(
+                        mode = currentMode,
+                        action = "SKIP",
+                        reason = "REVIVE_LOAD_MONTARIA",
+                        crosshairState = CrosshairState.HIDDEN,
+                        tapCount = tapCount,
+                        lastTapSummary = lastTapSummary,
+                        a11yActive = true
+                    )
+                }
+                dispatchReviveSkillTap(
+                    currentMode = currentMode,
+                    a11y = a11y,
+                    stepName = "CLICK_MONTARIA",
+                    summaryTag = "MONTARIA",
+                    candidates = MOUNT_BTN_CANDIDATES,
+                    fallbackPreview = MOUNT_BTN_X_FRAC to MOUNT_BTN_Y_FRAC,
+                    screenW = screenW,
+                    screenH = screenH,
+                    overlayBoundsOnScreen = overlayBoundsOnScreen,
+                    busyWithGesture = busyWithGesture,
+                    waitAfterMs = REVIVE_AFTER_MOUNT_WAIT_MS
+                ) { tapNow ->
+                    reviveStep = ReviveStep.WAIT_AFTER_MONTARIA
+                    reviveStepDeadlineMs = tapNow + SHORT_TAP_DURATION_MS + REVIVE_AFTER_MOUNT_WAIT_MS
+                }
+            }
+
+            ReviveStep.WAIT_AFTER_MONTARIA -> {
+                if (now < reviveStepDeadlineMs) {
+                    val remMs = (reviveStepDeadlineMs - now).coerceAtLeast(0L)
+                    Log.i(TAG, "[AUTO] REVIVE_SEQ step=WAIT_AFTER_MONTARIA_${REVIVE_AFTER_MOUNT_WAIT_MS}MS remMs=$remMs")
+                    AutoDecision(
+                        mode = currentMode,
+                        action = "SKIP",
+                        reason = "WAIT_MONTARIA_${remMs}MS",
+                        crosshairState = CrosshairState.PENDING_LOCK,
+                        targetX = SKILL_BUFF_X_FRAC * screenW,
+                        targetY = SKILL_BUFF_Y_FRAC * screenH,
+                        tapCount = tapCount,
+                        lastTapSummary = lastTapSummary,
+                        a11yActive = true
+                    )
+                } else {
+                    reviveStep = ReviveStep.CLICK_BUFF
+                    dispatchReviveBuffAndComplete(
+                        currentMode = currentMode,
+                        a11y = a11y,
+                        screenW = screenW,
+                        screenH = screenH,
+                        overlayBoundsOnScreen = overlayBoundsOnScreen,
+                        busyWithGesture = busyWithGesture
+                    )
+                }
+            }
+
+            ReviveStep.CLICK_BUFF -> {
+                if (roi.isBlackFrame) {
+                    Log.i(TAG, "[AUTO] REVIVE_SEQ step=BUFF_WAIT_LOAD black=true")
+                    return AutoDecision(
+                        mode = currentMode,
+                        action = "SKIP",
+                        reason = "REVIVE_LOAD_BUFF",
+                        crosshairState = CrosshairState.HIDDEN,
+                        tapCount = tapCount,
+                        lastTapSummary = lastTapSummary,
+                        a11yActive = true
+                    )
+                }
+                dispatchReviveBuffAndComplete(
+                    currentMode = currentMode,
+                    a11y = a11y,
+                    screenW = screenW,
+                    screenH = screenH,
+                    overlayBoundsOnScreen = overlayBoundsOnScreen,
+                    busyWithGesture = busyWithGesture
+                )
+            }
+
+            ReviveStep.NONE -> {
+                AutoDecision(
+                    mode = currentMode,
+                    action = "SKIP",
+                    reason = "REVIVE_IDLE",
+                    crosshairState = CrosshairState.HIDDEN,
+                    tapCount = tapCount,
+                    lastTapSummary = lastTapSummary,
+                    a11yActive = true
+                )
+            }
+        }
+    }
+
+    private fun executeReviveTapRetornar(
+        currentMode: AutoMode,
+        a11y: PocAccessibilityService,
+        roi: GreenArrowRoiResult,
+        now: Long,
+        screenW: Int,
+        screenH: Int,
+        overlayBoundsOnScreen: RectF,
+        busyWithGesture: Boolean
+    ): AutoDecision {
+        if (busyWithGesture) {
+            Log.i(TAG, "[AUTO] REVIVE_SEQ step=TAP_RETORNAR_WAIT_GESTURE")
+            return AutoDecision(
+                mode = currentMode,
+                action = "SKIP",
+                reason = "REVIVE_WAIT_GESTURE",
+                crosshairState = CrosshairState.HIDDEN,
+                tapCount = tapCount,
+                lastTapSummary = lastTapSummary,
+                a11yActive = true
+            )
+        }
+
+        val safePt = resolveSafeTapPoint(screenW, screenH, overlayBoundsOnScreen, RETORNAR_AQUI_CANDIDATES)
+        if (safePt == null) {
+            Log.w(TAG, "[AUTO] REVIVE_SEQ step=TAP_RETORNAR_BLOCKED_HUD")
+            return AutoDecision(
+                mode = currentMode,
+                action = "SKIP",
+                reason = "HUD_OVER_RETORNAR_AQUI",
+                crosshairState = CrosshairState.HIDDEN,
+                targetX = RETORNAR_AQUI_X_FRAC * screenW,
+                targetY = RETORNAR_AQUI_Y_FRAC * screenH,
+                tapCount = tapCount,
+                lastTapSummary = lastTapSummary,
+                a11yActive = true
+            )
+        }
+
+        val (tx, ty) = safePt
+        gestureStartedAtMs = now
+        gestureInFlight = true
+        val dispatched = a11y.dispatchTapGesture(
+            x = tx,
+            y = ty,
+            durationMs = SHORT_TAP_DURATION_MS,
+            callbackHandler = callbackHandler
+        ) { completed ->
+            onShortTapFinished(
+                completed = completed,
+                label = "REVIVE_RETORNAR_AQUI",
+                x = tx,
+                y = ty,
+                refreshWaitDeadline = false,
+                refreshWaitGoneStart = false
+            )
+        }
+
+        if (!dispatched) {
+            gestureInFlight = false
+            gestureStartedAtMs = 0L
+            Log.w(TAG, "[AUTO] REVIVE_SEQ step=TAP_RETORNAR_DISPATCH_REJECTED")
+            return AutoDecision(
+                mode = currentMode,
+                action = "SKIP",
+                reason = "DISPATCH_REJECTED",
+                crosshairState = CrosshairState.BLOCKED_NO_A11Y,
+                targetX = tx,
+                targetY = ty,
+                tapCount = tapCount,
+                lastTapSummary = lastTapSummary,
+                a11yActive = true
+            )
+        }
+
+        reviveTapSentAtMs = now
+        reviveRespawnClearStreak = 0
+        reviveStep = ReviveStep.WAIT_RESPAWN_LOAD
+        tapCount += 1
+        lastTapSummary = "#$tapCount REVIVE(${tx.toInt()},${ty.toInt()})"
+        Log.i(
+            TAG,
+            "[AUTO] REVIVE_SEQ step=TAP_RETORNAR_AQUI x=${tx.toInt()} y=${ty.toInt()} " +
+                "slate=${"%.2f".format(roi.retornarSlateRatio)} next=WAIT_RESPAWN_READY"
+        )
+
+        return AutoDecision(
+            mode = currentMode,
+            action = "TAP",
+            reason = "TAP_RETORNAR_AQUI",
+            crosshairState = CrosshairState.TAPPING_LIVE,
+            targetX = tx,
+            targetY = ty,
+            targetConf = roi.retornarSlateRatio,
+            tapCount = tapCount,
+            lastTapSummary = lastTapSummary,
+            a11yActive = true
+        )
+    }
+
+    private fun dispatchReviveSkillTap(
+        currentMode: AutoMode,
+        a11y: PocAccessibilityService,
+        stepName: String,
+        summaryTag: String,
+        candidates: Array<Pair<Float, Float>>,
+        fallbackPreview: Pair<Float, Float>,
+        screenW: Int,
+        screenH: Int,
+        overlayBoundsOnScreen: RectF,
+        busyWithGesture: Boolean,
+        waitAfterMs: Long = REVIVE_SKILL_WAIT_MS,
+        onDispatched: (tapNowMs: Long) -> Unit
+    ): AutoDecision {
+        if (busyWithGesture) {
+            Log.i(TAG, "[AUTO] REVIVE_SEQ step=${stepName}_WAIT_GESTURE")
+            return AutoDecision(
+                mode = currentMode,
+                action = "SKIP",
+                reason = "${stepName}_WAIT_GESTURE",
+                crosshairState = CrosshairState.HIDDEN,
+                tapCount = tapCount,
+                lastTapSummary = lastTapSummary,
+                a11yActive = true
+            )
+        }
+
+        val safePt = resolveSafeTapPoint(screenW, screenH, overlayBoundsOnScreen, candidates)
+        if (safePt == null) {
+            Log.w(TAG, "[AUTO] REVIVE_SEQ step=${stepName}_BLOCKED_HUD")
+            return AutoDecision(
+                mode = currentMode,
+                action = "SKIP",
+                reason = "HUD_OVER_$summaryTag",
+                crosshairState = CrosshairState.HIDDEN,
+                targetX = fallbackPreview.first * screenW,
+                targetY = fallbackPreview.second * screenH,
+                tapCount = tapCount,
+                lastTapSummary = lastTapSummary,
+                a11yActive = true
+            )
+        }
+
+        val (tx, ty) = safePt
+        val tapNow = SystemClock.elapsedRealtime()
+        gestureStartedAtMs = tapNow
+        gestureInFlight = true
+        val dispatched = a11y.dispatchTapGesture(
+            x = tx,
+            y = ty,
+            durationMs = SHORT_TAP_DURATION_MS,
+            callbackHandler = callbackHandler
+        ) { completed ->
+            onReviveSkillTapFinished(
+                completed = completed,
+                stepName = stepName,
+                x = tx,
+                y = ty,
+                waitAfterMs = waitAfterMs
+            )
+        }
+
+        if (!dispatched) {
+            gestureInFlight = false
+            gestureStartedAtMs = 0L
+            Log.w(TAG, "[AUTO] REVIVE_SEQ step=${stepName}_DISPATCH_REJECTED")
+            return AutoDecision(
+                mode = currentMode,
+                action = "SKIP",
+                reason = "DISPATCH_REJECTED",
+                crosshairState = CrosshairState.BLOCKED_NO_A11Y,
+                targetX = tx,
+                targetY = ty,
+                tapCount = tapCount,
+                lastTapSummary = lastTapSummary,
+                a11yActive = true
+            )
+        }
+
+        onDispatched(tapNow)
+        tapCount += 1
+        lastTapSummary = "#$tapCount $summaryTag(${tx.toInt()},${ty.toInt()})"
+        Log.i(TAG, "[AUTO] REVIVE_SEQ step=$stepName x=${tx.toInt()} y=${ty.toInt()} waitAfterMs=$waitAfterMs")
+
+        return AutoDecision(
+            mode = currentMode,
+            action = "TAP",
+            reason = stepName,
+            crosshairState = CrosshairState.TAPPING_LIVE,
+            targetX = tx,
+            targetY = ty,
+            tapCount = tapCount,
+            lastTapSummary = lastTapSummary,
+            a11yActive = true
+        )
+    }
+
+    private fun dispatchReviveBuffAndComplete(
+        currentMode: AutoMode,
+        a11y: PocAccessibilityService,
+        screenW: Int,
+        screenH: Int,
+        overlayBoundsOnScreen: RectF,
+        busyWithGesture: Boolean
+    ): AutoDecision {
+        if (busyWithGesture) {
+            Log.i(TAG, "[AUTO] REVIVE_SEQ step=BUFF_WAIT_GESTURE")
+            return AutoDecision(
+                mode = currentMode,
+                action = "SKIP",
+                reason = "BUFF_WAIT_GESTURE",
+                crosshairState = CrosshairState.HIDDEN,
+                tapCount = tapCount,
+                lastTapSummary = lastTapSummary,
+                a11yActive = true
+            )
+        }
+
+        val safePt = resolveSafeTapPoint(screenW, screenH, overlayBoundsOnScreen, SKILL_BUFF_CANDIDATES)
+        if (safePt == null) {
+            Log.w(TAG, "[AUTO] REVIVE_SEQ step=BUFF_BLOCKED_HUD")
+            return AutoDecision(
+                mode = currentMode,
+                action = "SKIP",
+                reason = "HUD_OVER_BUFF",
+                crosshairState = CrosshairState.HIDDEN,
+                targetX = SKILL_BUFF_X_FRAC * screenW,
+                targetY = SKILL_BUFF_Y_FRAC * screenH,
+                tapCount = tapCount,
+                lastTapSummary = lastTapSummary,
+                a11yActive = true
+            )
+        }
+
+        val (tx, ty) = safePt
+        val tapNow = SystemClock.elapsedRealtime()
+        gestureStartedAtMs = tapNow
+        gestureInFlight = true
+        cameraSettleUntilMs = tapNow + SHORT_TAP_DURATION_MS + REVIVE_POST_BUFF_SETTLE_MS
+
+        val dispatched = a11y.dispatchTapGesture(
+            x = tx,
+            y = ty,
+            durationMs = SHORT_TAP_DURATION_MS,
+            callbackHandler = callbackHandler
+        ) { completed ->
+            onShortTapFinished(
+                completed = completed,
+                label = "REVIVE_BUFF",
+                x = tx,
+                y = ty,
+                refreshWaitDeadline = false,
+                refreshWaitGoneStart = false
+            )
+        }
+
+        if (!dispatched) {
+            gestureInFlight = false
+            gestureStartedAtMs = 0L
+            cameraSettleUntilMs = 0L
+            Log.w(TAG, "[AUTO] REVIVE_SEQ step=BUFF_DISPATCH_REJECTED")
+            return AutoDecision(
+                mode = currentMode,
+                action = "SKIP",
+                reason = "DISPATCH_REJECTED",
+                crosshairState = CrosshairState.BLOCKED_NO_A11Y,
+                targetX = tx,
+                targetY = ty,
+                tapCount = tapCount,
+                lastTapSummary = lastTapSummary,
+                a11yActive = true
+            )
+        }
+
+        resetReviveStateMachine()
+        resetTargetStateMachine()
+        tapCount += 1
+        lastTapSummary = "#$tapCount BUFF(${tx.toInt()},${ty.toInt()})"
+        Log.i(TAG, "[AUTO] REVIVE_SEQ step=BUFF x=${tx.toInt()} y=${ty.toInt()}")
+        Log.i(TAG, "[AUTO] REVIVE_SEQ step=COMPLETED next=NORMAL_CYCLE settleMs=$REVIVE_POST_BUFF_SETTLE_MS")
+
+        return AutoDecision(
+            mode = currentMode,
+            action = "TAP",
+            reason = "REVIVE_BUFF",
+            crosshairState = CrosshairState.TAPPING_LIVE,
+            targetX = tx,
+            targetY = ty,
+            tapCount = tapCount,
+            lastTapSummary = lastTapSummary,
+            a11yActive = true
+        )
+    }
+
+    @Synchronized
+    private fun onReviveSkillTapFinished(
+        completed: Boolean,
+        stepName: String,
+        x: Float,
+        y: Float,
+        waitAfterMs: Long
+    ) {
+        val finishedAt = SystemClock.elapsedRealtime()
+        gestureInFlight = false
+        gestureStartedAtMs = 0L
+        if (mode == AutoMode.LIVE_SINGLE_TAP) {
+            if ((stepName == "CLICK_FURIA" && reviveStep == ReviveStep.WAIT_3000MS_AFTER_FURIA) ||
+                (stepName == "CLICK_LAMINA" && reviveStep == ReviveStep.WAIT_3000MS_AFTER_LAMINA) ||
+                (stepName == "CLICK_MONTARIA" && reviveStep == ReviveStep.WAIT_AFTER_MONTARIA)
+            ) {
+                reviveStepDeadlineMs = finishedAt + waitAfterMs
+            }
+        }
+        Log.i(
+            TAG,
+            "[AUTO] mode=${mode.name} action=${if (completed) "TAP_DONE" else "TAP_CANCELLED"} " +
+                "reason=REVIVE_${stepName}_${SHORT_TAP_DURATION_MS}MS x=${x.toInt()} y=${y.toInt()}"
+        )
+    }
+
+    // ==================== LÓGICA DO HOLD NA ESPADA (AGLOMERADO) ====================
+    private fun evaluateMobSwarmHold(
+        currentMode: AutoMode,
+        a11y: PocAccessibilityService,
+        roi: GreenArrowRoiResult,
+        now: Long,
+        screenW: Int,
+        screenH: Int,
+        overlayBoundsOnScreen: RectF
+    ): AutoDecision? {
+        return when (swarmHoldState) {
+            SwarmHoldState.IDLE -> {
+                if (!roi.mobSwarmEnter) {
+                    swarmEnterStreak = 0
+                    return null
+                }
+
+                swarmEnterStreak += 1
+                if (swarmEnterStreak < SWARM_ENTER_DEBOUNCE_READINGS) {
+                    Log.i(
+                        TAG,
+                        "[AUTO] MOB_SWARM_HOLD state=DEBOUNCE_ENTER streak=$swarmEnterStreak/$SWARM_ENTER_DEBOUNCE_READINGS " +
+                            "ratio=${"%.2f".format(roi.mobSwarmRatio)} quads=${roi.mobSwarmActiveQuadrants}"
+                    )
+                    return AutoDecision(
+                        mode = currentMode,
+                        action = "SKIP",
+                        reason = "SWARM_CONFIRM_${swarmEnterStreak}_OF_$SWARM_ENTER_DEBOUNCE_READINGS",
+                        crosshairState = CrosshairState.PENDING_LOCK,
+                        targetX = SWORD_BTN_X_FRAC * screenW,
+                        targetY = SWORD_BTN_Y_FRAC * screenH,
+                        targetConf = roi.mobSwarmRatio,
+                        tapCount = tapCount,
+                        lastTapSummary = lastTapSummary,
+                        a11yActive = true
+                    )
+                }
+
+                if (gestureInFlight || swordHoldInFlight || a11y.isContinuousHoldRunning()) {
+                    Log.i(TAG, "[AUTO] MOB_SWARM_HOLD state=WAIT_PREV_GESTURE")
+                    return AutoDecision(
+                        mode = currentMode,
+                        action = "SKIP",
+                        reason = "SWARM_WAIT_GESTURE",
+                        crosshairState = CrosshairState.PENDING_LOCK,
+                        targetX = SWORD_BTN_X_FRAC * screenW,
+                        targetY = SWORD_BTN_Y_FRAC * screenH,
+                        targetConf = roi.mobSwarmRatio,
+                        tapCount = tapCount,
+                        lastTapSummary = lastTapSummary,
+                        a11yActive = true
+                    )
+                }
+
+                val safeSword = resolveSafeTapPoint(screenW, screenH, overlayBoundsOnScreen, SWORD_BTN_CANDIDATES)
+                if (safeSword == null) {
+                    Log.w(TAG, "[AUTO] MOB_SWARM_HOLD state=BLOCKED_HUD")
+                    return AutoDecision(
+                        mode = currentMode,
+                        action = "SKIP",
+                        reason = "HUD_OVER_ESPADA",
+                        crosshairState = CrosshairState.HIDDEN,
+                        targetX = SWORD_BTN_X_FRAC * screenW,
+                        targetY = SWORD_BTN_Y_FRAC * screenH,
+                        targetConf = roi.mobSwarmRatio,
+                        tapCount = tapCount,
+                        lastTapSummary = lastTapSummary,
+                        a11yActive = true
+                    )
+                }
+
+                // Pausa o ciclo Alvo/seta verde e inicia o hold renovável na espada
+                resetTargetStateMachine()
+                cameraSettleUntilMs = 0L
+                swarmEnterStreak = 0
+                swarmExitClearStreak = 0
+
+                startOrRenewSwordHold(
+                    currentMode = currentMode,
+                    a11y = a11y,
+                    roi = roi,
+                    now = now,
+                    swordX = safeSword.first,
+                    swordY = safeSword.second,
+                    isRenewal = false
+                )
+            }
+
+            SwarmHoldState.HOLDING -> {
+                val safeSword = resolveSafeTapPoint(screenW, screenH, overlayBoundsOnScreen, SWORD_BTN_CANDIDATES)
+                if (safeSword == null) {
+                    swordHoldKeepAlive = false
+                    a11y.requestStopContinuousHold("HUD_OVER_ESPADA")
+                    swarmHoldState = if (swordHoldInFlight || a11y.isContinuousHoldRunning()) {
+                        SwarmHoldState.RELEASING
+                    } else {
+                        SwarmHoldState.IDLE
+                    }
+                    Log.w(TAG, "[AUTO] MOB_SWARM_HOLD state=BLOCKED_HUD_RELEASE")
+                    return AutoDecision(
+                        mode = currentMode,
+                        action = "SKIP",
+                        reason = "HUD_OVER_ESPADA",
+                        crosshairState = CrosshairState.HIDDEN,
+                        targetConf = roi.mobSwarmRatio,
+                        tapCount = tapCount,
+                        lastTapSummary = lastTapSummary,
+                        a11yActive = true
+                    )
+                }
+
+                if (roi.mobSwarmKeep) {
+                    swarmExitClearStreak = 0
+                } else {
+                    swarmExitClearStreak += 1
+                    if (swarmExitClearStreak >= SWARM_EXIT_DEBOUNCE_READINGS) {
+                        swordHoldKeepAlive = false
+                        swarmExitClearStreak = 0
+                        a11y.requestStopContinuousHold("SWARM_CLEARED")
+                        return if (swordHoldInFlight || a11y.isContinuousHoldRunning()) {
+                            swarmHoldState = SwarmHoldState.RELEASING
+                            Log.i(
+                                TAG,
+                                "[AUTO] MOB_SWARM_HOLD state=RELEASING reason=SWARM_CLEARED " +
+                                    "ratio=${"%.2f".format(roi.mobSwarmRatio)}"
+                            )
+                            AutoDecision(
+                                mode = currentMode,
+                                action = "SKIP",
+                                reason = "SWARM_RELEASING",
+                                crosshairState = CrosshairState.HIDDEN,
+                                targetX = activeSwordX,
+                                targetY = activeSwordY,
+                                targetConf = roi.mobSwarmRatio,
+                                tapCount = tapCount,
+                                lastTapSummary = lastTapSummary,
+                                a11yActive = true
+                            )
+                        } else {
+                            swarmHoldState = SwarmHoldState.IDLE
+                            resetTargetStateMachine()
+                            cameraSettleUntilMs = now + POST_HOLD_RELEASE_SETTLE_MS
+                            Log.i(TAG, "[AUTO] MOB_SWARM_HOLD state=RELEASED next=CLICK_TARGET_BTN")
+                            AutoDecision(
+                                mode = currentMode,
+                                action = "SKIP",
+                                reason = "SWARM_RELEASED",
+                                crosshairState = CrosshairState.HIDDEN,
+                                targetConf = roi.mobSwarmRatio,
+                                tapCount = tapCount,
+                                lastTapSummary = lastTapSummary,
+                                a11yActive = true
+                            )
+                        }
+                    } else {
+                        Log.i(
+                            TAG,
+                            "[AUTO] MOB_SWARM_HOLD state=DEBOUNCE_EXIT clearStreak=$swarmExitClearStreak/$SWARM_EXIT_DEBOUNCE_READINGS " +
+                                "ratio=${"%.2f".format(roi.mobSwarmRatio)}"
+                        )
+                    }
+                }
+
+                // Se a sessão contínua caiu por qualquer interrupção do sistema enquanto o aglomerado persiste, renova
+                if (!swordHoldInFlight && !a11y.isContinuousHoldRunning() && !gestureInFlight) {
+                    return startOrRenewSwordHold(
+                        currentMode = currentMode,
+                        a11y = a11y,
+                        roi = roi,
+                        now = now,
+                        swordX = safeSword.first,
+                        swordY = safeSword.second,
+                        isRenewal = true
+                    )
+                }
+
+                Log.i(
+                    TAG,
+                    "[AUTO] MOB_SWARM_HOLD state=HOLDING ratio=${"%.2f".format(roi.mobSwarmRatio)} " +
+                        "quads=${roi.mobSwarmActiveQuadrants} x=${activeSwordX.toInt()} y=${activeSwordY.toInt()}"
+                )
+                AutoDecision(
+                    mode = currentMode,
+                    action = "HOLD",
+                    reason = "MOB_SWARM_HOLD",
+                    crosshairState = CrosshairState.TAPPING_LIVE,
+                    targetX = activeSwordX,
+                    targetY = activeSwordY,
+                    targetConf = roi.mobSwarmRatio,
+                    tapCount = tapCount,
+                    lastTapSummary = lastTapSummary,
+                    a11yActive = true
+                )
+            }
+
+            SwarmHoldState.RELEASING -> {
+                if (swordHoldInFlight || a11y.isContinuousHoldRunning()) {
+                    Log.i(TAG, "[AUTO] MOB_SWARM_HOLD state=RELEASING_WAIT_CALLBACK")
+                    AutoDecision(
+                        mode = currentMode,
+                        action = "SKIP",
+                        reason = "SWARM_RELEASING",
+                        crosshairState = CrosshairState.HIDDEN,
+                        targetConf = roi.mobSwarmRatio,
+                        tapCount = tapCount,
+                        lastTapSummary = lastTapSummary,
+                        a11yActive = true
+                    )
+                } else {
+                    swarmHoldState = SwarmHoldState.IDLE
+                    swarmEnterStreak = 0
+                    swarmExitClearStreak = 0
+                    resetTargetStateMachine()
+                    cameraSettleUntilMs = now + POST_HOLD_RELEASE_SETTLE_MS
+                    Log.i(TAG, "[AUTO] MOB_SWARM_HOLD state=RELEASED next=CLICK_TARGET_BTN")
+                    AutoDecision(
+                        mode = currentMode,
+                        action = "SKIP",
+                        reason = "SWARM_RELEASED",
+                        crosshairState = CrosshairState.HIDDEN,
+                        targetConf = roi.mobSwarmRatio,
+                        tapCount = tapCount,
+                        lastTapSummary = lastTapSummary,
+                        a11yActive = true
+                    )
+                }
+            }
+        }
+    }
+
+    private fun startOrRenewSwordHold(
+        currentMode: AutoMode,
+        a11y: PocAccessibilityService,
+        roi: GreenArrowRoiResult,
+        now: Long,
+        swordX: Float,
+        swordY: Float,
+        isRenewal: Boolean
+    ): AutoDecision {
+        activeSwordX = swordX
+        activeSwordY = swordY
+        swordHoldKeepAlive = true
+        swordHoldInFlight = true
+        swordHoldHeartbeatAtMs = now
+        swarmHoldState = SwarmHoldState.HOLDING
+
+        val started = a11y.startContinuousHoldGesture(
+            x = swordX,
+            y = swordY,
+            chunkDurationMs = SWORD_HOLD_CHUNK_MS,
+            callbackHandler = callbackHandler,
+            shouldContinue = { shouldContinueSwordHoldCallback() },
+            onChunkHeartbeat = { onSwordHoldHeartbeat() },
+            onReleased = { completed -> onSwordHoldReleased(completed) }
+        )
+
+        if (!started) {
+            swordHoldKeepAlive = false
+            swordHoldInFlight = false
+            swordHoldHeartbeatAtMs = 0L
+            swarmHoldState = SwarmHoldState.IDLE
+            Log.w(TAG, "[AUTO] MOB_SWARM_HOLD state=DISPATCH_REJECTED x=${swordX.toInt()} y=${swordY.toInt()}")
+            return AutoDecision(
+                mode = currentMode,
+                action = "SKIP",
+                reason = "SWARM_HOLD_REJECTED",
+                crosshairState = CrosshairState.BLOCKED_NO_A11Y,
+                targetX = swordX,
+                targetY = swordY,
+                targetConf = roi.mobSwarmRatio,
+                tapCount = tapCount,
+                lastTapSummary = lastTapSummary,
+                a11yActive = true
+            )
+        }
+
+        if (!isRenewal) {
+            tapCount += 1
+        }
+        lastTapSummary = "#$tapCount ESPADA_HOLD(${swordX.toInt()},${swordY.toInt()})"
+        val logState = if (isRenewal) "RENEW" else "START"
+        Log.i(
+            TAG,
+            "[AUTO] MOB_SWARM_HOLD state=$logState x=${swordX.toInt()} y=${swordY.toInt()} " +
+                "chunkMs=$SWORD_HOLD_CHUNK_MS ratio=${"%.2f".format(roi.mobSwarmRatio)} quads=${roi.mobSwarmActiveQuadrants}"
+        )
+
+        return AutoDecision(
+            mode = currentMode,
+            action = "HOLD",
+            reason = "MOB_SWARM_HOLD_$logState",
+            crosshairState = CrosshairState.TAPPING_LIVE,
+            targetX = swordX,
+            targetY = swordY,
+            targetConf = roi.mobSwarmRatio,
+            tapCount = tapCount,
+            lastTapSummary = lastTapSummary,
+            a11yActive = true
+        )
+    }
+
+    @Synchronized
+    private fun shouldContinueSwordHoldCallback(): Boolean {
+        return mode == AutoMode.LIVE_SINGLE_TAP &&
+            reviveStep == ReviveStep.NONE &&
+            swarmHoldState == SwarmHoldState.HOLDING &&
+            swordHoldKeepAlive
+    }
+
+    @Synchronized
+    private fun onSwordHoldHeartbeat() {
+        swordHoldHeartbeatAtMs = SystemClock.elapsedRealtime()
+    }
+
+    @Synchronized
+    private fun onSwordHoldReleased(completed: Boolean) {
+        val finishedAt = SystemClock.elapsedRealtime()
+        swordHoldInFlight = false
+        swordHoldHeartbeatAtMs = 0L
+        if (swarmHoldState == SwarmHoldState.RELEASING) {
+            swarmHoldState = SwarmHoldState.IDLE
+            swarmEnterStreak = 0
+            swarmExitClearStreak = 0
+            if (mode == AutoMode.LIVE_SINGLE_TAP && reviveStep == ReviveStep.NONE) {
+                resetTargetStateMachine()
+                cameraSettleUntilMs = finishedAt + POST_HOLD_RELEASE_SETTLE_MS
+            }
+            Log.i(TAG, "[AUTO] MOB_SWARM_HOLD state=RELEASED completed=$completed next=CLICK_TARGET_BTN")
+        } else {
+            Log.i(TAG, "[AUTO] MOB_SWARM_HOLD state=CHUNK_ENDED completed=$completed keepAlive=$swordHoldKeepAlive")
+        }
+    }
+
+    // ==================== AÇÕES DO CICLO NORMAL (ALVO -> SETA VERDE) ====================
     private fun executeClickTargetBtn(
         currentMode: AutoMode,
         a11y: PocAccessibilityService,
         roi: GreenArrowRoiResult,
-        targetBtnX: Float,
-        targetBtnY: Float,
+        screenW: Int,
+        screenH: Int,
         overlayBoundsOnScreen: RectF
     ): AutoDecision {
-        if (!overlayBoundsOnScreen.isEmpty && overlayBoundsOnScreen.contains(targetBtnX, targetBtnY)) {
+        val safePt = resolveSafeTapPoint(screenW, screenH, overlayBoundsOnScreen, TARGET_BTN_CANDIDATES)
+        if (safePt == null) {
             logTargetMode(
                 state = TargetAttackState.CLICK_TARGET_BTN,
                 roi = roi,
@@ -646,8 +2313,8 @@ class AutomationController(
                 action = "SKIP",
                 reason = "HUD_OVER_TARGET_BTN",
                 crosshairState = CrosshairState.HIDDEN,
-                targetX = targetBtnX,
-                targetY = targetBtnY,
+                targetX = TARGET_BTN_X_FRAC * screenW,
+                targetY = TARGET_BTN_Y_FRAC * screenH,
                 targetConf = roi.greenRatio,
                 tapCount = tapCount,
                 lastTapSummary = lastTapSummary,
@@ -655,6 +2322,7 @@ class AutomationController(
             )
         }
 
+        val (targetBtnX, targetBtnY) = safePt
         val now = SystemClock.elapsedRealtime()
         gestureStartedAtMs = now
         gestureInFlight = true
@@ -670,7 +2338,8 @@ class AutomationController(
                 label = "CLICK_TARGET_BTN",
                 x = targetBtnX,
                 y = targetBtnY,
-                refreshWaitDeadline = true
+                refreshWaitDeadline = true,
+                refreshWaitGoneStart = false
             )
         }
 
@@ -725,11 +2394,12 @@ class AutomationController(
         currentMode: AutoMode,
         a11y: PocAccessibilityService,
         roi: GreenArrowRoiResult,
-        attackArrowX: Float,
-        attackArrowY: Float,
+        screenW: Int,
+        screenH: Int,
         overlayBoundsOnScreen: RectF
     ): AutoDecision {
-        if (!overlayBoundsOnScreen.isEmpty && overlayBoundsOnScreen.contains(attackArrowX, attackArrowY)) {
+        val safePt = resolveSafeTapPoint(screenW, screenH, overlayBoundsOnScreen, ATTACK_ARROW_CANDIDATES)
+        if (safePt == null) {
             logTargetMode(
                 state = TargetAttackState.CLICK_ATTACK_ARROW,
                 roi = roi,
@@ -740,8 +2410,8 @@ class AutomationController(
                 action = "SKIP",
                 reason = "HUD_OVER_ATTACK_ARROW",
                 crosshairState = CrosshairState.HIDDEN,
-                targetX = attackArrowX,
-                targetY = attackArrowY,
+                targetX = ATTACK_ARROW_X_FRAC * screenW,
+                targetY = ATTACK_ARROW_Y_FRAC * screenH,
                 targetConf = roi.greenRatio,
                 tapCount = tapCount,
                 lastTapSummary = lastTapSummary,
@@ -749,6 +2419,7 @@ class AutomationController(
             )
         }
 
+        val (attackArrowX, attackArrowY) = safePt
         val now = SystemClock.elapsedRealtime()
         gestureStartedAtMs = now
         gestureInFlight = true
@@ -764,7 +2435,8 @@ class AutomationController(
                 label = "CLICK_ATTACK_ARROW",
                 x = attackArrowX,
                 y = attackArrowY,
-                refreshWaitDeadline = false
+                refreshWaitDeadline = false,
+                refreshWaitGoneStart = true
             )
         }
 
@@ -791,6 +2463,7 @@ class AutomationController(
         }
 
         arrowGoneStreak = 0
+        waitArrowGoneStartedAtMs = now
         targetState = TargetAttackState.WAIT_ARROW_GONE
         tapCount += 1
         lastTapSummary = "#$tapCount SETA(${attackArrowX.toInt()},${attackArrowY.toInt()})"
@@ -801,11 +2474,136 @@ class AutomationController(
             extra = "action=TAP x=${attackArrowX.toInt()} y=${attackArrowY.toInt()} dur=${SHORT_TAP_DURATION_MS}ms next=WAIT_ARROW_GONE"
         )
 
-        // Mantém mira oculta sobre a ROI da seta verde para não interferir na leitura de WAIT_ARROW_GONE
         return AutoDecision(
             mode = currentMode,
             action = "TAP",
             reason = "CLICK_ATTACK_ARROW",
+            crosshairState = CrosshairState.HIDDEN,
+            targetX = attackArrowX,
+            targetY = attackArrowY,
+            targetConf = roi.greenRatio,
+            tapCount = tapCount,
+            lastTapSummary = lastTapSummary,
+            a11yActive = true
+        )
+    }
+
+    private fun executeArrowTimeoutRetry(
+        currentMode: AutoMode,
+        a11y: PocAccessibilityService,
+        roi: GreenArrowRoiResult,
+        screenW: Int,
+        screenH: Int,
+        timeoutSec: Int,
+        elapsedMs: Long,
+        overlayBoundsOnScreen: RectF
+    ): AutoDecision {
+        if (gestureInFlight || swordHoldInFlight || a11y.isContinuousHoldRunning()) {
+            logTargetMode(
+                state = TargetAttackState.WAIT_ARROW_GONE,
+                roi = roi,
+                extra = "action=SKIP reason=GESTURE_IN_FLIGHT_RETRY elapsedMs=$elapsedMs"
+            )
+            return AutoDecision(
+                mode = currentMode,
+                action = "SKIP",
+                reason = "GESTURE_IN_FLIGHT",
+                crosshairState = CrosshairState.HIDDEN,
+                targetX = ATTACK_ARROW_X_FRAC * screenW,
+                targetY = ATTACK_ARROW_Y_FRAC * screenH,
+                targetConf = roi.greenRatio,
+                tapCount = tapCount,
+                lastTapSummary = lastTapSummary,
+                a11yActive = true
+            )
+        }
+
+        val safePt = resolveSafeTapPoint(screenW, screenH, overlayBoundsOnScreen, ATTACK_ARROW_CANDIDATES)
+        if (safePt == null) {
+            logTargetMode(
+                state = TargetAttackState.WAIT_ARROW_GONE,
+                roi = roi,
+                extra = "action=SKIP reason=HUD_OVER_ATTACK_ARROW_TIMEOUT elapsedMs=$elapsedMs"
+            )
+            return AutoDecision(
+                mode = currentMode,
+                action = "SKIP",
+                reason = "HUD_OVER_ATTACK_ARROW",
+                crosshairState = CrosshairState.HIDDEN,
+                targetX = ATTACK_ARROW_X_FRAC * screenW,
+                targetY = ATTACK_ARROW_Y_FRAC * screenH,
+                targetConf = roi.greenRatio,
+                tapCount = tapCount,
+                lastTapSummary = lastTapSummary,
+                a11yActive = true
+            )
+        }
+
+        val (attackArrowX, attackArrowY) = safePt
+        val now = SystemClock.elapsedRealtime()
+        gestureStartedAtMs = now
+        gestureInFlight = true
+        cameraSettleUntilMs = now + SHORT_TAP_DURATION_MS + ARROW_RETRY_SETTLE_MS
+
+        val dispatched = a11y.dispatchTapGesture(
+            x = attackArrowX,
+            y = attackArrowY,
+            durationMs = SHORT_TAP_DURATION_MS,
+            callbackHandler = callbackHandler
+        ) { completed ->
+            onArrowTimeoutRetryFinished(
+                completed = completed,
+                x = attackArrowX,
+                y = attackArrowY
+            )
+        }
+
+        if (!dispatched) {
+            gestureInFlight = false
+            gestureStartedAtMs = 0L
+            cameraSettleUntilMs = 0L
+            logTargetMode(
+                state = TargetAttackState.WAIT_ARROW_GONE,
+                roi = roi,
+                extra = "action=SKIP reason=RETRY_DISPATCH_REJECTED elapsedMs=$elapsedMs"
+            )
+            return AutoDecision(
+                mode = currentMode,
+                action = "SKIP",
+                reason = "DISPATCH_REJECTED",
+                crosshairState = CrosshairState.BLOCKED_NO_A11Y,
+                targetX = attackArrowX,
+                targetY = attackArrowY,
+                targetConf = roi.greenRatio,
+                tapCount = tapCount,
+                lastTapSummary = lastTapSummary,
+                a11yActive = true
+            )
+        }
+
+        waitArrowGoneStartedAtMs = 0L
+        arrowGoneStreak = 0
+        arrowAppearFailures = 0
+        targetState = TargetAttackState.CLICK_TARGET_BTN
+        tapCount += 1
+        lastTapSummary = "#$tapCount RETRY(${attackArrowX.toInt()},${attackArrowY.toInt()})"
+
+        Log.i(
+            TAG,
+            "[AUTO] ARROW_TIMEOUT_RETRY sec=$timeoutSec elapsedMs=$elapsedMs " +
+                "x=${attackArrowX.toInt()} y=${attackArrowY.toInt()} " +
+                "dur=${SHORT_TAP_DURATION_MS}ms settle=${ARROW_RETRY_SETTLE_MS}ms next=CLICK_TARGET_BTN"
+        )
+        logTargetMode(
+            state = TargetAttackState.WAIT_ARROW_GONE,
+            roi = roi,
+            extra = "action=ARROW_TIMEOUT_RETRY sec=$timeoutSec elapsedMs=$elapsedMs next=CLICK_TARGET_BTN"
+        )
+
+        return AutoDecision(
+            mode = currentMode,
+            action = "TAP",
+            reason = "ARROW_TIMEOUT_RETRY_${timeoutSec}S",
             crosshairState = CrosshairState.HIDDEN,
             targetX = attackArrowX,
             targetY = attackArrowY,
@@ -822,21 +2620,46 @@ class AutomationController(
         label: String,
         x: Float,
         y: Float,
-        refreshWaitDeadline: Boolean
+        refreshWaitDeadline: Boolean,
+        refreshWaitGoneStart: Boolean
     ) {
         val finishedAt = SystemClock.elapsedRealtime()
         gestureInFlight = false
         gestureStartedAtMs = 0L
-        if (refreshWaitDeadline &&
-            mode == AutoMode.LIVE_SINGLE_TAP &&
-            targetState == TargetAttackState.WAIT_ARROW_APPEAR
-        ) {
-            waitArrowDeadlineMs = finishedAt + WAIT_ARROW_APPEAR_TIMEOUT_MS
+        if (mode == AutoMode.LIVE_SINGLE_TAP && reviveStep == ReviveStep.NONE) {
+            if (refreshWaitDeadline && targetState == TargetAttackState.WAIT_ARROW_APPEAR) {
+                waitArrowDeadlineMs = finishedAt + WAIT_ARROW_APPEAR_TIMEOUT_MS
+            }
+            if (refreshWaitGoneStart && targetState == TargetAttackState.WAIT_ARROW_GONE) {
+                waitArrowGoneStartedAtMs = finishedAt
+            }
         }
         Log.i(
             TAG,
             "[AUTO] mode=${mode.name} action=${if (completed) "TAP_DONE" else "TAP_CANCELLED"} " +
                 "reason=${label}_${SHORT_TAP_DURATION_MS}MS x=${x.toInt()} y=${y.toInt()}"
+        )
+    }
+
+    @Synchronized
+    private fun onArrowTimeoutRetryFinished(
+        completed: Boolean,
+        x: Float,
+        y: Float
+    ) {
+        val finishedAt = SystemClock.elapsedRealtime()
+        gestureInFlight = false
+        gestureStartedAtMs = 0L
+        cameraSettleUntilMs = if (mode == AutoMode.LIVE_SINGLE_TAP && reviveStep == ReviveStep.NONE) {
+            finishedAt + ARROW_RETRY_SETTLE_MS
+        } else {
+            0L
+        }
+        Log.i(
+            TAG,
+            "[AUTO] mode=${mode.name} action=${if (completed) "TAP_DONE" else "TAP_CANCELLED"} " +
+                "reason=ARROW_TIMEOUT_RETRY_${SHORT_TAP_DURATION_MS}MS x=${x.toInt()} y=${y.toInt()} " +
+                "settle=${ARROW_RETRY_SETTLE_MS}ms"
         )
     }
 
@@ -863,7 +2686,7 @@ class AutomationController(
         streakCount: Int,
         targetConf: Float
     ): AutoDecision? {
-        if (currentMode != AutoMode.LIVE_SINGLE_TAP || gestureInFlight) {
+        if (currentMode != AutoMode.LIVE_SINGLE_TAP || gestureInFlight || swordHoldInFlight || a11y.isContinuousHoldRunning()) {
             return null
         }
 
@@ -940,7 +2763,7 @@ class AutomationController(
         gestureInFlight = false
         gestureStartedAtMs = 0L
         lastCameraSwipeTimestampMs = finishedAt
-        cameraSettleUntilMs = if (completed && mode == AutoMode.LIVE_SINGLE_TAP) {
+        cameraSettleUntilMs = if (completed && mode == AutoMode.LIVE_SINGLE_TAP && reviveStep == ReviveStep.NONE) {
             finishedAt + CAMERA_SETTLE_AFTER_SWIPE_MS
         } else {
             0L
@@ -952,14 +2775,6 @@ class AutomationController(
         )
     }
 
-    /**
-     * Calcula um segmento horizontal curto na área central livre da tela, evitando:
-     *  - Analógico esquerdo (< 35% da largura)
-     *  - Coluna direita de skills/quests/minimapa (> 63% da largura)
-     *  - Barra superior de buffs/menus (< 31% da altura)
-     *  - Chat inferior e barra rápida (> 60% da altura)
-     *  - Bolinha M2 / painel HUD do overlay (safeOverlay)
-     */
     private fun computeSafeCameraSwipeSegment(
         screenW: Int,
         screenH: Int,
