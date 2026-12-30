@@ -223,6 +223,7 @@ class AutomationController(
         private const val SWARM_HOLD_MAX_MS = 8_000L
         private const val SWARM_HOLD_REENTRY_COOLDOWN_MS = 4_000L
         private const val SWARM_TARGET_PROBE_INTERVAL_MS = 1_000L
+        private const val SWARM_ARROW_CLICK_GRACE_MS = 1_000L
         private const val POST_HOLD_RELEASE_SETTLE_MS = 280L
 
         private const val WAIT_ARROW_APPEAR_TIMEOUT_MS = 1500L
@@ -631,6 +632,7 @@ class AutomationController(
     private var swarmEnterStreak: Int = 0
     private var swarmExitClearStreak: Int = 0
     private var swarmNextTargetProbeAtMs: Long = 0L
+    private var swarmArrowSkipLogged: Boolean = false
 
     @Volatile
     private var swordHoldInFlight: Boolean = false
@@ -656,6 +658,8 @@ class AutomationController(
 
     private var waitArrowDeadlineMs: Long = 0L
     private var waitArrowGoneStartedAtMs: Long = 0L
+    private var lastArrowClickAtMs: Long = 0L
+    private var arrowClickGraceUntilMs: Long = 0L
     private var arrowGoneStreak: Int = 0
     private var arrowAppearFailures: Int = 0
     private var noTargetAttempts: Int = 0
@@ -761,6 +765,8 @@ class AutomationController(
         targetState = TargetAttackState.CLICK_TARGET_BTN
         waitArrowDeadlineMs = 0L
         waitArrowGoneStartedAtMs = 0L
+        lastArrowClickAtMs = 0L
+        arrowClickGraceUntilMs = 0L
         arrowGoneStreak = 0
         arrowAppearFailures = 0
         roamStickReentryAllowedAtMs = 0L
@@ -1109,10 +1115,62 @@ class AutomationController(
         }
 
         // ==================== PRIORIDADE 2: COMBATE EM AGLOMERADO (HOLD NA ESPADA) ====================
+        val swarmCandidate = roi.mobSwarmEnter ||
+            swarmEnterStreak > 0 ||
+            swarmHoldState != SwarmHoldState.IDLE ||
+            swordHoldInFlight ||
+            swordHoldKeepAlive ||
+            a11y.isContinuousHoldRunning()
+        val arrowRecentlyClicked = now < arrowClickGraceUntilMs
+        val arrowFlowProtected = targetState == TargetAttackState.WAIT_ARROW_GONE || arrowRecentlyClicked
+        val probeFoundNewArrow = swarmHoldState == SwarmHoldState.WAIT_PROBE_ARROW &&
+            roi.greenArrowVisible &&
+            !arrowFlowProtected
+        val skipSwarmForArrow = (roi.greenArrowVisible || arrowFlowProtected) && !probeFoundNewArrow
+
         if (roi.mobSwarmEnter || swarmEnterStreak > 0 || swarmHoldState != SwarmHoldState.IDLE) {
             interruptRoamStickImmediate("MOB_SWARM_HOLD")
         }
-        if (swarmHoldState != SwarmHoldState.IDLE || roi.mobSwarmEnter || swarmEnterStreak > 0) {
+        if (skipSwarmForArrow) {
+            if (swarmCandidate || roi.greenArrowVisible) {
+                stopSwarmForArrowActive(a11y)
+            }
+            if (swarmCandidate) {
+                val reason = when {
+                    roi.greenArrowVisible && arrowRecentlyClicked -> "ARROW_VISIBLE_AFTER_RECENT_CLICK"
+                    roi.greenArrowVisible -> "ARROW_VISIBLE"
+                    targetState == TargetAttackState.WAIT_ARROW_GONE -> "WAIT_ARROW_GONE"
+                    else -> "ARROW_CLICK_GRACE"
+                }
+                if (!swarmArrowSkipLogged) {
+                    Log.i(
+                        TAG,
+                        "[AUTO] SWARM_SKIP_ARROW_ACTIVE reason=$reason targetState=${targetState.name} " +
+                            "graceRemainingMs=${(arrowClickGraceUntilMs - now).coerceAtLeast(0L)}"
+                    )
+                }
+                swarmArrowSkipLogged = true
+            } else {
+                swarmArrowSkipLogged = false
+            }
+
+            if (arrowRecentlyClicked && targetState != TargetAttackState.WAIT_ARROW_GONE) {
+                targetState = TargetAttackState.WAIT_ARROW_GONE
+                waitArrowGoneStartedAtMs = lastArrowClickAtMs.takeIf { it > 0L } ?: now
+                arrowGoneStreak = 0
+            } else if (roi.greenArrowVisible &&
+                !arrowRecentlyClicked &&
+                targetState == TargetAttackState.CLICK_TARGET_BTN
+            ) {
+                targetState = TargetAttackState.CLICK_ATTACK_ARROW
+            }
+        } else {
+            swarmArrowSkipLogged = false
+        }
+
+        if (!skipSwarmForArrow &&
+            (swarmHoldState != SwarmHoldState.IDLE || roi.mobSwarmEnter || swarmEnterStreak > 0)
+        ) {
             val swarmDecision = evaluateMobSwarmHold(
                 currentMode = currentMode,
                 a11y = a11y,
@@ -2482,6 +2540,16 @@ class AutomationController(
         )
     }
 
+    private fun stopSwarmForArrowActive(a11y: PocAccessibilityService) {
+        swordHoldKeepAlive = false
+        a11y.requestStopContinuousHold("SWARM_ARROW_ACTIVE")
+        swarmHoldState = SwarmHoldState.IDLE
+        swarmEnterStreak = 0
+        swarmExitClearStreak = 0
+        swarmNextTargetProbeAtMs = 0L
+        swordHoldStartedAtMs = 0L
+    }
+
     private fun startSwarmTargetProbe(
         currentMode: AutoMode,
         a11y: PocAccessibilityService,
@@ -2922,6 +2990,8 @@ class AutomationController(
 
         arrowGoneStreak = 0
         waitArrowGoneStartedAtMs = now
+        lastArrowClickAtMs = now
+        arrowClickGraceUntilMs = now + SWARM_ARROW_CLICK_GRACE_MS
         targetState = TargetAttackState.WAIT_ARROW_GONE
         tapCount += 1
         lastTapSummary = "#$tapCount SETA(${attackArrowX.toInt()},${attackArrowY.toInt()})"
@@ -3040,6 +3110,8 @@ class AutomationController(
         }
 
         waitArrowGoneStartedAtMs = 0L
+        lastArrowClickAtMs = now
+        arrowClickGraceUntilMs = now + SWARM_ARROW_CLICK_GRACE_MS
         arrowGoneStreak = 0
         arrowAppearFailures = 0
         targetState = TargetAttackState.CLICK_TARGET_BTN
