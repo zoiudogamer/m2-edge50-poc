@@ -9,13 +9,13 @@ android {
 
     defaultConfig {
         applicationId = "com.metin2.poc"
-        minSdk = 31 // Android 12+ (Motorola Edge 50 Pro roda Android 14/15)
+        minSdk = 28 // Android 9.0+ (compatível com Pocophone F1 Android 9/10 e Android 11..15)
         targetSdk = 34
         versionCode = 1
-        versionName = "0.1-phase1"
+        versionName = "0.1-pocof1"
 
         ndk {
-            // ARMv9 64-bit puro do Snapdragon 7 Gen 3
+            // 64-bit arm64-v8a (Snapdragon 845 do Pocophone F1 e superiores)
             abiFilters += listOf("arm64-v8a")
         }
     }

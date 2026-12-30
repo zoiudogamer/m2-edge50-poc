@@ -68,12 +68,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         val instructions = TextView(this).apply {
-            text = "IMPORTANTE (Motorola Edge 50 Pro — Android 14/15):\n" +
-                "1. No popup de transmissão, mude de 'Um único app' para 'TELA INTEIRA'.\n" +
+            text = "IMPORTANTE (Compatível com Pocophone F1 Android 9/10 e Android 11+):\n" +
+                "1. Autorize a captura de tela no popup do sistema (em Android 14+, escolha 'TELA INTEIRA').\n" +
                 "2. A automação inicia sempre em AUTO:OFF. Use os botões do overlay p/ alternar OFF -> DRY -> LIVE.\n" +
-                "3. Para usar LIVE_SINGLE_TAP, ative 'M2 Edge50 POC AutoTap' em Acessibilidade " +
-                "(se aparecer cinza no Android 14/15: Config -> Apps -> M2 Edge50 POC -> ⋮ -> Permitir configurações restritas).\n" +
-                "4. Emergência: botão físico VOLUME - volta imediatamente para AUTO:OFF."
+                "3. Para usar LIVE, ative 'Autofarm AutoTap' em Acessibilidade (na MIUI/Poco F1, também autorize 'Exibir janelas pop-up' se solicitado).\n" +
+                "4. Pausa rápida: botão físico VOLUME - volta imediatamente para AUTO:OFF."
             textSize = 12.5f
             setTextColor(Color.LTGRAY)
             setPadding(0, 14, 0, 16)
@@ -151,11 +150,15 @@ class MainActivity : AppCompatActivity() {
 
     private fun proceedWithOverlayAndProjection() {
         if (!Settings.canDrawOverlays(this)) {
-            val intent = Intent(
+            val pkgIntent = Intent(
                 Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                 Uri.parse("package:$packageName")
             )
-            overlaySettingsLauncher.launch(intent)
+            try {
+                overlaySettingsLauncher.launch(pkgIntent)
+            } catch (_: Exception) {
+                overlaySettingsLauncher.launch(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION))
+            }
             return
         }
         requestMediaProjection()

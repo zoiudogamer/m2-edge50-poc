@@ -411,7 +411,8 @@ class PocAccessibilityService : AccessibilityService() {
         callbackHandler: Handler?,
         onFinished: (completed: Boolean) -> Unit
     ): Boolean {
-        val safeDuration = durationMs.coerceIn(40L, 10_000L)
+        val maxAllowed = GestureDescription.getMaxGestureDuration().coerceAtMost(10_000L)
+        val safeDuration = durationMs.coerceIn(40L, maxAllowed)
         val path = Path().apply { moveTo(x, y) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, safeDuration)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
