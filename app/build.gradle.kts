@@ -9,7 +9,7 @@ android {
 
     defaultConfig {
         applicationId = "com.metin2.poc"
-        minSdk = 31 // Android 12+ (Motorola Edge 50 Pro roda Android 14/15)
+        minSdk = 26
         targetSdk = 34
         versionCode = 1
         versionName = "0.1-phase1"
