@@ -23,6 +23,11 @@ class PocAccessibilityService : AccessibilityService() {
         fun isActive(): Boolean = instance != null
     }
 
+    private val holdLock = Any()
+    private var activeHoldSessionId = 0
+    private var holdRunning = false
+    private var holdStopRequested = false
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
@@ -34,11 +39,251 @@ class PocAccessibilityService : AccessibilityService() {
     }
 
     override fun onKeyEvent(event: KeyEvent?): Boolean {
-        // Kill-switch físico: Volume Down desliga imediatamente a automação caso esteja ativa
+        // Kill-switch físico: Volume Down desliga imediatamente a automação e encerra qualquer hold ativo
         if (event?.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            requestStopContinuousHold("VOLUME_DOWN_EMERGENCY")
             emergencyStopListener?.invoke()
         }
         return false // Não consome o botão de volume do sistema
+    }
+
+    fun isContinuousHoldRunning(): Boolean = synchronized(holdLock) { holdRunning }
+
+    fun requestStopContinuousHold(reason: String = "STOP") {
+        val wasRunning = synchronized(holdLock) {
+            if (holdRunning && !holdStopRequested) {
+                holdStopRequested = true
+                true
+            } else {
+                false
+            }
+        }
+        if (wasRunning) {
+            Log.i(TAG, "[A11Y] Solicitação de término do hold contínuo (reason=$reason)")
+        }
+    }
+
+    /**
+     * Mantém pressionado o ponto (x, y) por janelas curtas renováveis (~550ms) usando StrokeDescription
+     * contínuo (continueStroke) com fallback p/ chunks renovados, permitindo liberação rápida e segura
+     * sem bloquear VOLUME_DOWN nem travar gestureInFlight.
+     */
+    fun startContinuousHoldGesture(
+        x: Float,
+        y: Float,
+        chunkDurationMs: Long = 550L,
+        callbackHandler: Handler?,
+        shouldContinue: () -> Boolean,
+        onChunkHeartbeat: () -> Unit,
+        onReleased: (completed: Boolean) -> Unit
+    ): Boolean {
+        val sessionId: Int
+        synchronized(holdLock) {
+            if (holdRunning) {
+                return false
+            }
+            activeHoldSessionId += 1
+            sessionId = activeHoldSessionId
+            holdRunning = true
+            holdStopRequested = false
+        }
+
+        val safeChunkMs = chunkDurationMs.coerceIn(250L, 1_500L)
+        val holdPath = Path().apply { moveTo(x, y) }
+
+        val started = dispatchHoldChunk(
+            sessionId = sessionId,
+            holdPath = holdPath,
+            x = x,
+            y = y,
+            chunkMs = safeChunkMs,
+            prevStroke = null,
+            useWillContinue = true,
+            callbackHandler = callbackHandler,
+            shouldContinue = shouldContinue,
+            onChunkHeartbeat = onChunkHeartbeat,
+            onReleased = onReleased
+        ) || dispatchHoldChunk(
+            sessionId = sessionId,
+            holdPath = holdPath,
+            x = x,
+            y = y,
+            chunkMs = safeChunkMs,
+            prevStroke = null,
+            useWillContinue = false,
+            callbackHandler = callbackHandler,
+            shouldContinue = shouldContinue,
+            onChunkHeartbeat = onChunkHeartbeat,
+            onReleased = onReleased
+        )
+
+        if (!started) {
+            synchronized(holdLock) {
+                if (activeHoldSessionId == sessionId) {
+                    holdRunning = false
+                    holdStopRequested = false
+                }
+            }
+        }
+        return started
+    }
+
+    private fun finishHoldSession(
+        sessionId: Int,
+        completed: Boolean,
+        onReleased: (completed: Boolean) -> Unit
+    ) {
+        val shouldNotify = synchronized(holdLock) {
+            if (activeHoldSessionId == sessionId && holdRunning) {
+                holdRunning = false
+                holdStopRequested = false
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldNotify) {
+            onReleased(completed)
+        }
+    }
+
+    private fun dispatchHoldReleaseTail(
+        sessionId: Int,
+        holdPath: Path,
+        prevStroke: GestureDescription.StrokeDescription,
+        callbackHandler: Handler?,
+        onReleased: (completed: Boolean) -> Unit
+    ) {
+        try {
+            val tailStroke = prevStroke.continueStroke(holdPath, 0L, 40L, false)
+            val tailGesture = GestureDescription.Builder().addStroke(tailStroke).build()
+            val accepted = dispatchGesture(
+                tailGesture,
+                object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        finishHoldSession(sessionId, true, onReleased)
+                    }
+
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        finishHoldSession(sessionId, false, onReleased)
+                    }
+                },
+                callbackHandler
+            )
+            if (!accepted) {
+                finishHoldSession(sessionId, false, onReleased)
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "[A11Y] Exceção ao finalizar cauda do hold; liberando sessão.", t)
+            finishHoldSession(sessionId, false, onReleased)
+        }
+    }
+
+    private fun dispatchHoldChunk(
+        sessionId: Int,
+        holdPath: Path,
+        x: Float,
+        y: Float,
+        chunkMs: Long,
+        prevStroke: GestureDescription.StrokeDescription?,
+        useWillContinue: Boolean,
+        callbackHandler: Handler?,
+        shouldContinue: () -> Boolean,
+        onChunkHeartbeat: () -> Unit,
+        onReleased: (completed: Boolean) -> Unit
+    ): Boolean {
+        val aborted = synchronized(holdLock) {
+            activeHoldSessionId != sessionId || !holdRunning || holdStopRequested
+        }
+        if (aborted) {
+            return false
+        }
+
+        return try {
+            val stroke = if (useWillContinue) {
+                prevStroke?.continueStroke(holdPath, 0L, chunkMs, true)
+                    ?: GestureDescription.StrokeDescription(holdPath, 0L, chunkMs, true)
+            } else {
+                GestureDescription.StrokeDescription(holdPath, 0L, chunkMs, false)
+            }
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+
+            val accepted = dispatchGesture(
+                gesture,
+                object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        onChunkHeartbeat()
+                        val stopNow = synchronized(holdLock) {
+                            activeHoldSessionId != sessionId || !holdRunning || holdStopRequested
+                        } || !shouldContinue()
+
+                        if (stopNow) {
+                            if (useWillContinue) {
+                                dispatchHoldReleaseTail(
+                                    sessionId = sessionId,
+                                    holdPath = holdPath,
+                                    prevStroke = stroke,
+                                    callbackHandler = callbackHandler,
+                                    onReleased = onReleased
+                                )
+                            } else {
+                                finishHoldSession(sessionId, true, onReleased)
+                            }
+                            return
+                        }
+
+                        val renewed = dispatchHoldChunk(
+                            sessionId = sessionId,
+                            holdPath = holdPath,
+                            x = x,
+                            y = y,
+                            chunkMs = chunkMs,
+                            prevStroke = if (useWillContinue) stroke else null,
+                            useWillContinue = useWillContinue,
+                            callbackHandler = callbackHandler,
+                            shouldContinue = shouldContinue,
+                            onChunkHeartbeat = onChunkHeartbeat,
+                            onReleased = onReleased
+                        ) || (useWillContinue && dispatchHoldChunk(
+                            sessionId = sessionId,
+                            holdPath = holdPath,
+                            x = x,
+                            y = y,
+                            chunkMs = chunkMs,
+                            prevStroke = null,
+                            useWillContinue = false,
+                            callbackHandler = callbackHandler,
+                            shouldContinue = shouldContinue,
+                            onChunkHeartbeat = onChunkHeartbeat,
+                            onReleased = onReleased
+                        ))
+
+                        if (!renewed) {
+                            finishHoldSession(sessionId, false, onReleased)
+                        }
+                    }
+
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        finishHoldSession(sessionId, false, onReleased)
+                    }
+                },
+                callbackHandler
+            )
+            if (!accepted) {
+                Log.w(
+                    TAG,
+                    "[A11Y] dispatchHoldChunk retornou false em (${x.toInt()}, ${y.toInt()}) willContinue=$useWillContinue"
+                )
+            }
+            accepted
+        } catch (t: Throwable) {
+            Log.w(
+                TAG,
+                "[A11Y] Exceção em dispatchHoldChunk (${x.toInt()}, ${y.toInt()}) willContinue=$useWillContinue",
+                t
+            )
+            false
+        }
     }
 
     fun dispatchTapGesture(
@@ -128,10 +373,12 @@ class PocAccessibilityService : AccessibilityService() {
     }
 
     override fun onInterrupt() {
+        requestStopContinuousHold("SERVICE_INTERRUPT")
         Log.w(TAG, "[A11Y] PocAccessibilityService interrompido.")
     }
 
     override fun onDestroy() {
+        requestStopContinuousHold("SERVICE_DESTROY")
         if (instance === this) {
             instance = null
         }

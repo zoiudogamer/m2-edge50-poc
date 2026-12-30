@@ -2212,7 +2212,7 @@ class AutomationController(
             callbackHandler = callbackHandler,
             shouldContinue = { shouldContinueSwordHoldCallback() },
             onChunkHeartbeat = { onSwordHoldHeartbeat() },
-            onReleased = { completed -> onSwordHoldReleased(completed) }
+            onReleased = { completed: Boolean -> onSwordHoldReleased(completed) }
         )
 
         if (!started) {

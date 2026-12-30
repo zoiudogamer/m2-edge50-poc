@@ -37,6 +37,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
 import kotlin.math.hypot
@@ -45,6 +46,7 @@ class VisionPocService : Service() {
 
     companion object {
         private const val TAG = "M2POC"
+        private const val PREFS_NAME = "m2_poc_prefs"
         private const val LOOP_INTERVAL_MS = 330L // ~3.0 FPS (idêntico ao LOOP_DELAY=0.35s do PC)
         private const val TARGET_CAPTURE_MAX_DIM = 960 // Escala leve no VirtualDisplay preservando nitidez da seta verde
         private const val CROSSHAIR_SIZE_PX = 96
@@ -66,6 +68,7 @@ class VisionPocService : Service() {
     private var visionTextView: TextView? = null
     private var autoTextView: TextView? = null
     private var modeBtnView: TextView? = null
+    private var arrowTimeoutBtnView: TextView? = null
     private var thrBtnView: TextView? = null
     private var stabBtnView: TextView? = null
     private var durBtnView: TextView? = null
@@ -121,7 +124,11 @@ class VisionPocService : Service() {
             return START_NOT_STICKY
         }
 
-        automation = AutomationController(callbackHandler = mainHandler)
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        automation = AutomationController(
+            callbackHandler = mainHandler,
+            prefs = prefs
+        )
         PocAccessibilityService.emergencyStopListener = {
             automation?.forceOff("VOLUME_DOWN_EMERGENCY")
             mainHandler.post {
@@ -354,6 +361,12 @@ class VisionPocService : Service() {
             }
         }
 
+        val initialTimeoutSec = automation?.arrowTimeoutSec ?: AutomationController.DEFAULT_ARROW_TIMEOUT_SEC
+        arrowTimeoutBtnView = makePillButton("Seta:${initialTimeoutSec}s", 0xFF0F766E.toInt()) {
+            automation?.cycleArrowTimeoutSec()
+            refreshControlBarUi()
+        }
+
         thrBtnView = makePillButton("Thr:0.45", 0xFF1E3A8A.toInt()) {
             automation?.cycleConfThreshold()
             refreshControlBarUi()
@@ -384,11 +397,17 @@ class VisionPocService : Service() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             addView(modeBtnView)
+            addView(arrowTimeoutBtnView)
             addView(thrBtnView)
             addView(stabBtnView)
             addView(durBtnView)
             addView(a11yBtnView)
             addView(closeBtn)
+        }
+
+        val controlsScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(controlsRow)
         }
 
         val container = LinearLayout(this).apply {
@@ -398,7 +417,7 @@ class VisionPocService : Service() {
             addView(headerRow)
             addView(visionTextView)
             addView(autoTextView)
-            addView(controlsRow)
+            addView(controlsScroll)
             addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
                 updateHudBoundsOnUiThread()
             }
@@ -588,6 +607,7 @@ class VisionPocService : Service() {
         modeBtnView?.setBackgroundColor(modeColor)
         bubbleDrawable?.setColor(modeColor)
 
+        arrowTimeoutBtnView?.text = "Seta:${auto.arrowTimeoutSec}s"
         thrBtnView?.text = "Thr:${"%.2f".format(auto.confThreshold)}"
         stabBtnView?.text = "Stab:${auto.requiredStabilityHits}x"
         durBtnView?.text = if (auto.tapDurationMs >= 1000L) "Hold:${auto.tapDurationMs}ms" else "Tap:${auto.tapDurationMs}ms"
@@ -751,7 +771,12 @@ class VisionPocService : Service() {
         val image = imageReader?.acquireLatestImage()
         if (image != null) {
             try {
-                lastRoiResult = AutomationController.inspectGreenArrowRoi(image)
+                lastRoiResult = AutomationController.inspectGreenArrowRoi(
+                    image = image,
+                    realScreenW = curRealW,
+                    realScreenH = curRealH,
+                    overlayBoundsOnScreen = hudBoundsOnScreen
+                )
             } catch (t: Throwable) {
                 Log.e(TAG, "Erro ao inspecionar ROI da seta verde", t)
             } finally {
@@ -774,9 +799,10 @@ class VisionPocService : Service() {
                     Color.RED to "TELA PRETA (selecione 'Tela inteira' no popup) | TARGET_MODE"
                 } else {
                     val arrowLabel = if (roi.greenArrowVisible) "SETA:ON" else "SETA:OFF"
-                    val txt = "[TARGET_MODE | ${auto.currentTargetStateName()}] $arrowLabel | " +
-                        "greenPx:${roi.greenPx}/${roi.totalRoiPx} (min:${roi.minRequiredPx}, ${"%.1f".format(roi.greenRatio * 100f)}%) | " +
-                        "roi:${roi.checkMs}ms"
+                    val reviveFlag = if (roi.retornarAquiVisible) " | RET:ON" else ""
+                    val swarmFlag = if (roi.mobSwarmKeep) " | SWARM:${(roi.mobSwarmRatio * 100f).toInt()}%(${roi.mobSwarmActiveQuadrants}Q)" else ""
+                    val txt = "[${auto.currentTargetStateName()}] $arrowLabel (lim:${auto.arrowTimeoutSec}s)$reviveFlag$swarmFlag | " +
+                        "greenPx:${roi.greenPx}/${roi.totalRoiPx} | roi:${roi.checkMs}ms"
                     Color.GREEN to txt
                 }
 
@@ -796,6 +822,7 @@ class VisionPocService : Service() {
     override fun onDestroy() {
         running = false
         PocAccessibilityService.emergencyStopListener = null
+        PocAccessibilityService.instance?.requestStopContinuousHold("SERVICE_DESTROY")
         automation?.forceOff("SERVICE_DESTROY")
         workerHandler?.removeCallbacksAndMessages(null)
         runCatching { projection?.unregisterCallback(projectionCallback) }
