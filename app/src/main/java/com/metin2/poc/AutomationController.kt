@@ -170,6 +170,7 @@ class AutomationController(
         private const val JEWEL_UI_SIGNATURE_ROWS = 6
         private const val JEWEL_UI_CHANGED_CELLS = 14
         private const val JEWEL_UI_CHANGE_CONFIRM_READINGS = 2
+        private const val JEWEL_TELEPORT_CLOSE_CONFIRM_READINGS = 3
         private const val JEWEL_PREPARE_TIMEOUT_MS = 5_000L
         private const val JEWEL_PORTAL_TIMEOUT_MS = 2_500L
         private const val JEWEL_TELEPORT_TIMEOUT_MS = 4_000L
@@ -2291,7 +2292,7 @@ class AutomationController(
                     jewelTeleportConfirmStreak = 0
                     jewelTeleportConfirmCandidateSignature = intArrayOf()
                 }
-                if (jewelTeleportConfirmStreak >= JEWEL_UI_CHANGE_CONFIRM_READINGS) {
+                if (jewelTeleportConfirmStreak >= JEWEL_TELEPORT_CLOSE_CONFIRM_READINGS) {
                     jewelTeleportStep = JewelTeleportStep.WAIT_RESUME
                     jewelStepDeadlineMs = now + JEWEL_RESUME_WAIT_MS
                     Log.i(TAG, "[AUTO] JEWEL_TP_PORTAL_CLOSED confirmed=true")
