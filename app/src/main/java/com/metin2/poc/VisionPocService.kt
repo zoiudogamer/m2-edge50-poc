@@ -68,6 +68,7 @@ class VisionPocService : Service() {
     private var visionTextView: TextView? = null
     private var autoTextView: TextView? = null
     private var modeBtnView: TextView? = null
+    private var jewelModeBtnView: TextView? = null
     private var arrowTimeoutBtnView: TextView? = null
     private var thrBtnView: TextView? = null
     private var stabBtnView: TextView? = null
@@ -365,6 +366,11 @@ class VisionPocService : Service() {
             }
         }
 
+        jewelModeBtnView = makePillButton("Modo Joia:OFF", 0xFF374151.toInt()) {
+            automation?.setJewelModeEnabled(automation?.jewelModeEnabled != true)
+            refreshControlBarUi()
+        }
+
         val initialTimeoutSec = automation?.arrowTimeoutSec ?: AutomationController.DEFAULT_ARROW_TIMEOUT_SEC
         arrowTimeoutBtnView = makePillButton("Seta:${initialTimeoutSec}s", 0xFF0F766E.toInt()) {
             automation?.cycleArrowTimeoutSec()
@@ -401,6 +407,7 @@ class VisionPocService : Service() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             addView(modeBtnView)
+            addView(jewelModeBtnView)
             addView(arrowTimeoutBtnView)
             addView(thrBtnView)
             addView(stabBtnView)
@@ -611,6 +618,11 @@ class VisionPocService : Service() {
         modeBtnView?.setBackgroundColor(modeColor)
         bubbleDrawable?.setColor(modeColor)
 
+        jewelModeBtnView?.text = if (auto.jewelModeEnabled) "Modo Joia:ON" else "Modo Joia:OFF"
+        jewelModeBtnView?.setBackgroundColor(
+            if (auto.jewelModeEnabled) 0xFF854D0E.toInt() else 0xFF374151.toInt()
+        )
+
         arrowTimeoutBtnView?.text = "Seta:${auto.arrowTimeoutSec}s"
         thrBtnView?.text = "Thr:${"%.2f".format(auto.confThreshold)}"
         stabBtnView?.text = "Stab:${auto.requiredStabilityHits}x"
@@ -779,7 +791,9 @@ class VisionPocService : Service() {
                     image = image,
                     realScreenW = curRealW,
                     realScreenH = curRealH,
-                    overlayBoundsOnScreen = hudBoundsOnScreen
+                    overlayBoundsOnScreen = hudBoundsOnScreen,
+                    includeJewelSignals = automation?.jewelModeEnabled == true &&
+                        automation?.mode == AutoMode.LIVE_SINGLE_TAP
                 )
             } catch (t: Throwable) {
                 Log.e(TAG, "Erro ao inspecionar ROI da seta verde", t)
