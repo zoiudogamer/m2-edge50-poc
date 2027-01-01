@@ -74,8 +74,11 @@ enum class PostMoveBuffStep {
     UNMOUNT,
     LAMINA,
     WAIT_AFTER_LAMINA,
+    WAIT_AFTER_FURIA,
     FURIA,
     MOUNT,
+    JEWEL_MOUNT_FINAL,
+    NORMAL_MOUNT_FINAL,
     BUFF,
     WAIT_BUFF_CALLBACK
 }
@@ -125,24 +128,28 @@ class AutomationController(
 
         const val PREF_KEY_ARROW_TIMEOUT_SEC = "arrow_timeout_sec"
         const val MIN_ARROW_TIMEOUT_SEC = 1
-        const val MAX_ARROW_TIMEOUT_SEC = 10
+        const val MAX_ARROW_TIMEOUT_SEC = 20
         const val MAX_JEWEL_ARROW_TIMEOUT_SEC = 20
         const val DEFAULT_ARROW_TIMEOUT_SEC = 5
 
         // Frações normalizadas calibráveis para Motorola Edge 50 Pro em paisagem; não são coordenadas do Poco F1.
-        private const val JEWEL_RING_X_FRAC = 0.945f
-        private const val JEWEL_RING_Y_FRAC = 0.885f
-        private const val JEWEL_SELECT_X_FRAC = 0.500f
-        private const val JEWEL_SELECT_Y_FRAC = 0.560f
+        private const val JEWEL_RING_X_FRAC = 0.840f
+        private const val JEWEL_RING_Y_FRAC = 0.895f
+        private const val JEWEL_SELECT_X_FRAC = 0.405f
+        private const val JEWEL_SELECT_Y_FRAC = 0.525f
         private val JEWEL_RING_CANDIDATES = arrayOf(
             JEWEL_RING_X_FRAC to JEWEL_RING_Y_FRAC,
-            0.925f to 0.885f,
-            0.955f to 0.915f
+            0.820f to 0.895f,
+            0.860f to 0.895f,
+            0.840f to 0.875f,
+            0.840f to 0.915f
         )
         private val JEWEL_SELECT_CANDIDATES = arrayOf(
             JEWEL_SELECT_X_FRAC to JEWEL_SELECT_Y_FRAC,
-            0.500f to 0.600f,
-            0.470f to 0.560f
+            0.385f to 0.525f,
+            0.425f to 0.525f,
+            0.405f to 0.505f,
+            0.405f to 0.545f
         )
         private const val JEWEL_UI_SIGNATURE_COLUMNS = 8
         private const val JEWEL_UI_SIGNATURE_ROWS = 6
@@ -161,8 +168,8 @@ class AutomationController(
         const val ATTACK_ARROW_Y_FRAC = 0.190f
 
         // Pergaminho de Retorno, separado do botão de revive "Retornar aqui"
-        const val NORMAL_RETURN_X_FRAC = 0.785f
-        const val NORMAL_RETURN_Y_FRAC = 0.675f
+        const val NORMAL_RETURN_X_FRAC = 0.840f
+        const val NORMAL_RETURN_Y_FRAC = 0.670f
 
         // Revive ("Retornar aqui" no canto superior esquerdo)
         const val RETORNAR_AQUI_X_FRAC = 0.133f
@@ -201,10 +208,10 @@ class AutomationController(
         )
         private val NORMAL_RETURN_CANDIDATES = arrayOf(
             NORMAL_RETURN_X_FRAC to NORMAL_RETURN_Y_FRAC,
-            0.765f to 0.675f,
-            0.805f to 0.675f,
-            0.785f to 0.640f,
-            0.785f to 0.710f
+            0.820f to 0.670f,
+            0.860f to 0.670f,
+            0.840f to 0.650f,
+            0.840f to 0.690f
         )
         private val SKILL_FURIA_CANDIDATES = arrayOf(
             SKILL_FURIA_X_FRAC to SKILL_FURIA_Y_FRAC,
@@ -719,8 +726,8 @@ class AutomationController(
             imgH: Int
         ): Pair<Float, Float>? {
             val step = 3
-            val x0 = (0.20f * imgW).toInt()
-            val x1 = (0.82f * imgW).toInt()
+            val x0 = (0.70f * imgW).toInt()
+            val x1 = (0.98f * imgW).toInt()
             val y0 = (0.70f * imgH).toInt()
             val y1 = (0.96f * imgH).toInt()
             val columns = ((x1 - x0 + step - 1) / step).coerceAtLeast(1)
@@ -801,7 +808,7 @@ class AutomationController(
                 if (componentW in 20..70 && componentH in 5..24 &&
                     aspectRatio in 1.8f..7.0f &&
                     area >= 120 && area.toFloat() / boundingArea >= 0.35f &&
-                    (x0 + ((left + right) / 2f) * step) / imgW in 0.30f..0.80f &&
+                    (x0 + ((left + right) / 2f) * step) / imgW in 0.70f..0.98f &&
                     (y0 + ((top + bottom) / 2f) * step) / imgH in 0.70f..0.96f &&
                     area > bestArea
                 ) {
@@ -1781,6 +1788,7 @@ class AutomationController(
                             )
                         }
 
+                        resetTargetStateMachine()
                         startPostMoveBuffSeq(
                             origin = "NORMAL_RETURN",
                             now = now,
@@ -2233,7 +2241,10 @@ class AutomationController(
                         skip("POST_MOVE_WAIT_RETURN_${(postMoveStepDeadlineMs - now).coerceAtLeast(0L)}MS")
                     }
                 } else {
-                    postMoveBuffStep = PostMoveBuffStep.UNMOUNT
+                    postMoveBuffStep = if (
+                        postMoveBuffOrigin == "JEWEL_TP" ||
+                        postMoveBuffOrigin == "NORMAL_RETURN"
+                    ) PostMoveBuffStep.MOUNT else PostMoveBuffStep.UNMOUNT
                     runPostMoveMountBuffSeq(
                         currentMode, a11y, roi, now, screenW, screenH, overlayBoundsOnScreen
                     )
@@ -2269,7 +2280,25 @@ class AutomationController(
                 if (now < postMoveStepDeadlineMs) {
                     skip("POST_MOVE_WAIT_LAMINA_${(postMoveStepDeadlineMs - now).coerceAtLeast(0L)}MS")
                 } else {
-                    postMoveBuffStep = PostMoveBuffStep.FURIA
+                    postMoveBuffStep = if (
+                        postMoveBuffOrigin == "JEWEL_TP" ||
+                        postMoveBuffOrigin == "NORMAL_RETURN"
+                    ) {
+                        PostMoveBuffStep.BUFF
+                    } else {
+                        PostMoveBuffStep.FURIA
+                    }
+                    runPostMoveMountBuffSeq(
+                        currentMode, a11y, roi, now, screenW, screenH, overlayBoundsOnScreen
+                    )
+                }
+            }
+
+            PostMoveBuffStep.WAIT_AFTER_FURIA -> {
+                if (now < postMoveStepDeadlineMs) {
+                    skip("POST_MOVE_WAIT_FURIA_${(postMoveStepDeadlineMs - now).coerceAtLeast(0L)}MS")
+                } else {
+                    postMoveBuffStep = PostMoveBuffStep.LAMINA
                     runPostMoveMountBuffSeq(
                         currentMode, a11y, roi, now, screenW, screenH, overlayBoundsOnScreen
                     )
@@ -2282,7 +2311,18 @@ class AutomationController(
                 label = "FURIA",
                 candidates = SKILL_FURIA_CANDIDATES,
                 fallbackPreview = SKILL_FURIA_X_FRAC to SKILL_FURIA_Y_FRAC,
-                nextStep = PostMoveBuffStep.MOUNT,
+                nextStep = if (
+                    postMoveBuffOrigin == "JEWEL_TP" ||
+                    postMoveBuffOrigin == "NORMAL_RETURN"
+                ) {
+                    PostMoveBuffStep.WAIT_AFTER_FURIA
+                } else {
+                    PostMoveBuffStep.MOUNT
+                },
+                waitAfterMs = if (
+                    postMoveBuffOrigin == "JEWEL_TP" ||
+                    postMoveBuffOrigin == "NORMAL_RETURN"
+                ) REVIVE_SKILL_WAIT_MS else 0L,
                 screenW = screenW,
                 screenH = screenH,
                 overlayBoundsOnScreen = overlayBoundsOnScreen
@@ -2294,7 +2334,38 @@ class AutomationController(
                 label = "MOUNT",
                 candidates = MOUNT_BTN_CANDIDATES,
                 fallbackPreview = MOUNT_BTN_X_FRAC to MOUNT_BTN_Y_FRAC,
-                nextStep = PostMoveBuffStep.BUFF,
+                nextStep = if (
+                    postMoveBuffOrigin == "JEWEL_TP" ||
+                    postMoveBuffOrigin == "NORMAL_RETURN"
+                ) {
+                    PostMoveBuffStep.FURIA
+                } else {
+                    PostMoveBuffStep.BUFF
+                },
+                screenW = screenW,
+                screenH = screenH,
+                overlayBoundsOnScreen = overlayBoundsOnScreen
+            )
+
+            PostMoveBuffStep.JEWEL_MOUNT_FINAL -> dispatchPostMoveTap(
+                currentMode = currentMode,
+                a11y = a11y,
+                label = "MOUNT",
+                candidates = MOUNT_BTN_CANDIDATES,
+                fallbackPreview = MOUNT_BTN_X_FRAC to MOUNT_BTN_Y_FRAC,
+                nextStep = PostMoveBuffStep.NONE,
+                screenW = screenW,
+                screenH = screenH,
+                overlayBoundsOnScreen = overlayBoundsOnScreen
+            )
+
+            PostMoveBuffStep.NORMAL_MOUNT_FINAL -> dispatchPostMoveTap(
+                currentMode = currentMode,
+                a11y = a11y,
+                label = "MOUNT",
+                candidates = MOUNT_BTN_CANDIDATES,
+                fallbackPreview = MOUNT_BTN_X_FRAC to MOUNT_BTN_Y_FRAC,
+                nextStep = PostMoveBuffStep.NONE,
                 screenW = screenW,
                 screenH = screenH,
                 overlayBoundsOnScreen = overlayBoundsOnScreen
@@ -2441,6 +2512,9 @@ class AutomationController(
             abortPostMoveBuffSeq(if (completed) "MODE_CHANGED" else "${label}_GESTURE_CANCELLED")
             return
         }
+        val completesPostMoveSequence =
+            (postMoveBuffOrigin == "JEWEL_TP" || postMoveBuffOrigin == "NORMAL_RETURN") &&
+                postMoveNextStep == PostMoveBuffStep.NONE
         postMoveBuffStep = postMoveNextStep
         postMoveNextStep = PostMoveBuffStep.NONE
         postMoveStepDeadlineMs = if (waitAfterMs > 0L) {
@@ -2453,6 +2527,9 @@ class AutomationController(
             "[AUTO] POST_MOVE_BUFF_SEQ step=${label}_DONE x=${x.toInt()} y=${y.toInt()} " +
                 "waitAfterMs=$waitAfterMs"
         )
+        if (completesPostMoveSequence) {
+            completePostMoveBuffSeq()
+        }
     }
 
     @Synchronized
@@ -2463,6 +2540,22 @@ class AutomationController(
             abortPostMoveBuffSeq(if (completed) "MODE_CHANGED" else "BUFF_GESTURE_CANCELLED")
             return
         }
+        if (postMoveBuffOrigin == "JEWEL_TP") {
+            postMoveBuffStep = PostMoveBuffStep.JEWEL_MOUNT_FINAL
+            postMoveStepDeadlineMs = 0L
+            Log.i(TAG, "[AUTO] POST_MOVE_BUFF_SEQ step=BUFF_DONE next=MOUNT")
+            return
+        }
+        if (postMoveBuffOrigin == "NORMAL_RETURN") {
+            postMoveBuffStep = PostMoveBuffStep.NORMAL_MOUNT_FINAL
+            postMoveStepDeadlineMs = 0L
+            Log.i(TAG, "[AUTO] POST_MOVE_BUFF_SEQ step=BUFF_DONE next=MOUNT")
+            return
+        }
+        completePostMoveBuffSeq()
+    }
+
+    private fun completePostMoveBuffSeq() {
         val origin = postMoveBuffOrigin
         resetPostMoveBuffState()
         resetTargetStateMachine()
