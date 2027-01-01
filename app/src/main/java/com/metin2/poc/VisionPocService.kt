@@ -601,6 +601,64 @@ class VisionPocService : Service() {
             (loc[0] + activeOverlay.width).toFloat(),
             (loc[1] + activeOverlay.height).toFloat()
         )
+        if (activeOverlay === hud) {
+            moveHudAwayFromAttackArrowRoi(hud, hudBoundsOnScreen)
+        }
+    }
+
+    private fun moveHudAwayFromAttackArrowRoi(hud: View, bounds: RectF) {
+        val params = hudParams ?: return
+        val (screenW, screenH) = if (curRealW > 0 && curRealH > 0) {
+            curRealW to curRealH
+        } else {
+            readPhysicalScreenSize()
+        }
+        if (screenW <= 0 || screenH <= 0) return
+
+        val padding = 8f
+        val arrowRoi = RectF(
+            AutomationController.ARROW_ROI_LEFT_FRAC * screenW - padding,
+            AutomationController.ARROW_ROI_TOP_FRAC * screenH - padding,
+            AutomationController.ARROW_ROI_RIGHT_FRAC * screenW + padding,
+            AutomationController.ARROW_ROI_BOTTOM_FRAC * screenH + padding
+        )
+        val overlapsArrowRoi = bounds.left < arrowRoi.right &&
+            bounds.right > arrowRoi.left &&
+            bounds.top < arrowRoi.bottom &&
+            bounds.bottom > arrowRoi.top
+        if (!overlapsArrowRoi) return
+
+        val rightAlignedX = (screenW - hud.width - 28).coerceAtLeast(0)
+        val rightAlignedBounds = RectF(
+            rightAlignedX.toFloat(),
+            bounds.top,
+            (rightAlignedX + hud.width).toFloat(),
+            bounds.bottom
+        )
+        val rightSideStillCoversArrow = rightAlignedBounds.left < arrowRoi.right &&
+            rightAlignedBounds.right > arrowRoi.left
+        val rightAlignedY = if (rightSideStillCoversArrow) {
+            (arrowRoi.bottom + padding).toInt()
+        } else {
+            params.y
+        }
+        if (params.x == rightAlignedX && params.y == rightAlignedY) return
+
+        val oldX = params.x
+        val oldY = params.y
+        params.x = rightAlignedX
+        params.y = rightAlignedY
+        try {
+            windowManager?.updateViewLayout(hud, params)
+            Log.i(
+                TAG,
+                "[HUD] reposition reason=ATTACK_ARROW_ROI from=($oldX,$oldY) to=($rightAlignedX,$rightAlignedY)"
+            )
+        } catch (e: RuntimeException) {
+            params.x = oldX
+            params.y = oldY
+            Log.e(TAG, "Falha ao reposicionar HUD fora da ROI da seta", e)
+        }
     }
 
     private fun refreshControlBarUi(lastDecision: AutoDecision? = null) {
