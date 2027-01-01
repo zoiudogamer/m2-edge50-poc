@@ -1,184 +1,100 @@
 package com.metin2.poc
 
-import android.Manifest
 import android.app.Activity
-import android.content.Context
-import android.content.Intent
-import android.content.pm.PackageManager
 import android.graphics.Color
-import android.media.projection.MediaProjectionManager
-import android.net.Uri
-import android.os.Build
 import android.os.Bundle
-import android.provider.Settings
+import android.util.DisplayMetrics
+import android.util.Log
 import android.view.Gravity
-import android.widget.Button
+import android.view.MotionEvent
+import android.view.View
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AppCompatActivity
-import androidx.core.content.ContextCompat
+import java.util.Locale
+import kotlin.math.roundToInt
 
-class MainActivity : AppCompatActivity() {
+class MainActivity : Activity() {
 
-    private lateinit var statusLabel: TextView
-
-    private val notifPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) {
-        proceedWithOverlayAndProjection()
-    }
-
-    private val overlaySettingsLauncher = registerForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) {
-        if (Settings.canDrawOverlays(this)) {
-            requestMediaProjection()
-        } else {
-            statusLabel.setTextColor(Color.RED)
-            statusLabel.text = "Permissão 'Sobrepor a outros apps' negada. Ative para exibir o HUD de FPS."
-        }
-    }
-
-    private val mediaProjectionLauncher = registerForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-            val svcIntent = Intent(this, VisionPocService::class.java).apply {
-                putExtra("RESULT_CODE", result.resultCode)
-                putExtra("RESULT_DATA", result.data)
-            }
-            ContextCompat.startForegroundService(this, svcIntent)
-            finish() // Fecha a Activity; apenas a pílula flutuante permanece ativa sobre o jogo
-        } else {
-            statusLabel.setTextColor(Color.RED)
-            statusLabel.text = "Captura de tela cancelada."
-        }
-    }
+    private lateinit var touchResult: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        hideSystemBars()
 
-        val title = TextView(this).apply {
-            text = "Metin2 Vision POC — Fase 1 (Visão + Automação de Teste)"
-            textSize = 18f
+        val (width, height) = realScreenSize()
+        val heading = TextView(this).apply {
+            text = "XY Probe — captura de toque em paisagem"
+            textSize = 23f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
         }
-
         val instructions = TextView(this).apply {
-            text = "IMPORTANTE (Motorola Edge 50 Pro — Android 14/15):\n" +
-                "1. No popup de transmissão, mude de 'Um único app' para 'TELA INTEIRA'.\n" +
-                "2. A automação inicia sempre em AUTO:OFF. Use os botões do overlay p/ alternar OFF -> DRY -> LIVE.\n" +
-                "3. Para usar LIVE_SINGLE_TAP, ative 'M2 Edge50 POC AutoTap' em Acessibilidade " +
-                "(se aparecer cinza no Android 14/15: Config -> Apps -> M2 Edge50 POC -> ⋮ -> Permitir configurações restritas).\n" +
-                "4. Emergência: botão físico VOLUME - volta imediatamente para AUTO:OFF."
-            textSize = 12.5f
+            text = "Toque em qualquer ponto. Coordenadas e frações aparecem abaixo e no Logcat (tag XY_PROBE)."
+            textSize = 16f
             setTextColor(Color.LTGRAY)
-            setPadding(0, 14, 0, 16)
+            gravity = Gravity.CENTER
+            setPadding(0, 20, 0, 32)
+        }
+        touchResult = TextView(this).apply {
+            text = "Tela real: w=$width px, h=$height px\nAguardando toque..."
+            textSize = 20f
+            setTextColor(Color.rgb(104, 220, 180))
+            gravity = Gravity.CENTER
         }
 
-        statusLabel = TextView(this).apply {
-            text = buildA11yStatusText()
-            textSize = 13f
-            setTextColor(Color.CYAN)
-            setPadding(0, 0, 0, 16)
-        }
-
-        val a11yBtn = Button(this).apply {
-            text = "ABRIR CONFIGURAÇÕES DE ACESSIBILIDADE (OPCIONAL P/ MODO LIVE)"
-            setOnClickListener {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            }
-        }
-
-        val startBtn = Button(this).apply {
-            text = "INICIAR CAPTURA + OVERLAY (AUTO INICIA OFF)"
-            setOnClickListener { onStartClicked() }
-        }
-
-        val stopBtn = Button(this).apply {
-            text = "PARAR SERVIÇO (SE ATIVO)"
-            setOnClickListener {
-                stopService(Intent(this@MainActivity, VisionPocService::class.java))
-                statusLabel.setTextColor(Color.YELLOW)
-                statusLabel.text = "Serviço encerrado."
-            }
-        }
-
-        val content = LinearLayout(this).apply {
+        setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setPadding(64, 28, 64, 28)
-            addView(title)
-            addView(instructions)
-            addView(statusLabel)
-            addView(startBtn)
-            addView(a11yBtn)
-            addView(stopBtn)
-        }
-
-        val scroll = ScrollView(this).apply {
-            isFillViewport = true
+            setPadding(32, 24, 32, 24)
             setBackgroundColor(Color.rgb(18, 22, 28))
-            addView(content)
-        }
-        setContentView(scroll)
+            addView(heading)
+            addView(instructions)
+            addView(touchResult)
+        })
     }
 
-    private fun onStartClicked() {
-        val modelExists = try {
-            assets.open("best_640_fp16.tflite").close()
-            true
-        } catch (_: Exception) {
-            false
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            recordTouch(event)
         }
-        if (!modelExists) {
-            statusLabel.setTextColor(Color.RED)
-            statusLabel.text = "ERRO: 'best_640_fp16.tflite' não encontrado em app/src/main/assets/!"
-            return
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-        } else {
-            proceedWithOverlayAndProjection()
-        }
+        return true
     }
 
-    private fun proceedWithOverlayAndProjection() {
-        if (!Settings.canDrawOverlays(this)) {
-            val intent = Intent(
-                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                Uri.parse("package:$packageName")
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) hideSystemBars()
+    }
+
+    private fun recordTouch(event: MotionEvent) {
+        val (width, height) = realScreenSize()
+        val px = event.rawX.roundToInt()
+        val py = event.rawY.roundToInt()
+        val xFrac = px.toDouble() / width
+        val yFrac = py.toDouble() / height
+        val xText = String.format(Locale.US, "%.6f", xFrac)
+        val yText = String.format(Locale.US, "%.6f", yFrac)
+
+        touchResult.text = "px=$px   py=$py\nw=$width   h=$height\nxFrac=$xText\nyFrac=$yText"
+        Log.i("XY_PROBE", "px=$px py=$py w=$width h=$height xFrac=$xText yFrac=$yText")
+    }
+
+    @Suppress("DEPRECATION")
+    private fun realScreenSize(): Pair<Int, Int> {
+        val metrics = DisplayMetrics()
+        windowManager.defaultDisplay.getRealMetrics(metrics)
+        return metrics.widthPixels to metrics.heightPixels
+    }
+
+    @Suppress("DEPRECATION")
+    private fun hideSystemBars() {
+        window.decorView.systemUiVisibility = (
+            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
             )
-            overlaySettingsLauncher.launch(intent)
-            return
-        }
-        requestMediaProjection()
-    }
-
-    override fun onResume() {
-        super.onResume()
-        if (::statusLabel.isInitialized) {
-            statusLabel.setTextColor(if (PocAccessibilityService.isActive()) Color.GREEN else Color.CYAN)
-            statusLabel.text = buildA11yStatusText()
-        }
-    }
-
-    private fun buildA11yStatusText(): String {
-        return if (PocAccessibilityService.isActive()) {
-            "Pronto. Acessibilidade ATIVA (modos OFF / DRY / LIVE disponíveis)."
-        } else {
-            "Pronto. Acessibilidade INATIVA (OFF e DRY_RUN funcionam; ative p/ usar LIVE_SINGLE_TAP)."
-        }
-    }
-
-    private fun requestMediaProjection() {
-        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        mediaProjectionLauncher.launch(mpm.createScreenCaptureIntent())
     }
 }
