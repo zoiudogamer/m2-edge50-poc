@@ -854,13 +854,10 @@ class VisionPocService : Service() {
                         automation?.mode == AutoMode.LIVE_SINGLE_TAP
                 )
             } catch (t: Throwable) {
-                lastRoiResult = null
                 Log.e(TAG, "Erro ao inspecionar ROI da seta verde", t)
             } finally {
                 image.close()
             }
-        } else {
-            lastRoiResult = null
         }
 
         val roi = lastRoiResult
