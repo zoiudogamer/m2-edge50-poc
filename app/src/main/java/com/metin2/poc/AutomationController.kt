@@ -68,7 +68,7 @@ enum class JewelTeleportStep {
 
 enum class PostMoveBuffStep {
     NONE,
-    NORMAL_RETURN_PREPARING,
+    NORMAL_RETURN_SCROLL_PREPARING,
     WAIT_TAP_CALLBACK,
     WAIT_MOVE_SETTLE,
     UNMOUNT,
@@ -152,7 +152,6 @@ class AutomationController(
         private const val JEWEL_PORTAL_TIMEOUT_MS = 2_500L
         private const val JEWEL_TELEPORT_TIMEOUT_MS = 4_000L
         private const val JEWEL_RESUME_WAIT_MS = 5_000L
-        private const val NORMAL_RETURN_AFTER_STONE_LOCK_MS = 20_000L
 
         // ==================== COORDENADAS NORMALIZADAS (PAISAGEM) ====================
         // Ciclo normal: Botão "Alvo" e seta verde de ataque na barra superior do alvo
@@ -160,6 +159,10 @@ class AutomationController(
         const val TARGET_BTN_Y_FRAC = 0.760f
         const val ATTACK_ARROW_X_FRAC = 0.330f
         const val ATTACK_ARROW_Y_FRAC = 0.190f
+
+        // Pergaminho de Retorno, separado do botão de revive "Retornar aqui"
+        const val NORMAL_RETURN_X_FRAC = 0.785f
+        const val NORMAL_RETURN_Y_FRAC = 0.675f
 
         // Revive ("Retornar aqui" no canto superior esquerdo)
         const val RETORNAR_AQUI_X_FRAC = 0.133f
@@ -195,6 +198,13 @@ class AutomationController(
             0.188f to 0.139f,
             0.078f to 0.139f,
             0.205f to 0.146f
+        )
+        private val NORMAL_RETURN_CANDIDATES = arrayOf(
+            NORMAL_RETURN_X_FRAC to NORMAL_RETURN_Y_FRAC,
+            0.765f to 0.675f,
+            0.805f to 0.675f,
+            0.785f to 0.640f,
+            0.785f to 0.710f
         )
         private val SKILL_FURIA_CANDIDATES = arrayOf(
             SKILL_FURIA_X_FRAC to SKILL_FURIA_Y_FRAC,
@@ -284,7 +294,6 @@ class AutomationController(
         private const val WAIT_ARROW_APPEAR_TIMEOUT_MS = 1500L
         private const val ARROW_GONE_DEBOUNCE_READINGS = 2
         private const val ARROW_FAILS_BEFORE_SWIPE = 3
-        private const val ARROW_RETRY_SETTLE_MS = 450L
 
         private const val REVIVE_DETECT_DEBOUNCE_READINGS = 2
         private const val REVIVE_PRE_TAP_WAIT_MS = 5_000L
@@ -929,7 +938,6 @@ class AutomationController(
     private var postMoveNextStep: PostMoveBuffStep = PostMoveBuffStep.NONE
     private var postMoveStepDeadlineMs: Long = 0L
     private var postMoveTapInFlight: Boolean = false
-    private var stoneAttackStartedAtMs: Long = 0L
     @Volatile
     private var jewelTeleportStep: JewelTeleportStep = JewelTeleportStep.NONE
     private var jewelStepDeadlineMs: Long = 0L
@@ -938,7 +946,6 @@ class AutomationController(
     private var jewelUiChangeStreak: Int = 0
     private var jewelTeleportEnabledStreak: Int = 0
     private var jewelTapInFlight: Boolean = false
-    private var jewelRetryBlocked: Boolean = false
 
     init {
         Log.i(TAG, "[AUTO] MODE=NORMAL")
@@ -1006,7 +1013,6 @@ class AutomationController(
         jewelModeEnabled = enabled
         if (!enabled) {
             abortJewelTeleport("JEWEL_MODE_DISABLED")
-            jewelRetryBlocked = false
             if (arrowTimeoutSec > MAX_ARROW_TIMEOUT_SEC) {
                 setArrowTimeoutSec(MAX_ARROW_TIMEOUT_SEC, "JEWEL_MODE_DISABLED")
             }
@@ -1043,7 +1049,6 @@ class AutomationController(
         targetState = TargetAttackState.CLICK_TARGET_BTN
         waitArrowDeadlineMs = 0L
         waitArrowGoneStartedAtMs = 0L
-        stoneAttackStartedAtMs = 0L
         lastArrowClickAtMs = 0L
         arrowClickGraceUntilMs = 0L
         arrowGoneStreak = 0
@@ -1083,7 +1088,6 @@ class AutomationController(
                 "step=${postMoveBuffStep.name} reason=$reason"
         )
         resetPostMoveBuffState()
-        stoneAttackStartedAtMs = 0L
         interruptSwordHoldImmediate(reason)
         interruptRoamStickImmediate(reason)
         PocAccessibilityService.instance?.requestStopContinuousHold(reason)
@@ -1112,7 +1116,6 @@ class AutomationController(
     private fun abortJewelTeleport(reason: String) {
         if (jewelTeleportStep == JewelTeleportStep.NONE) return
         Log.w(TAG, "[AUTO] MODO_JOIA_TELEPORT state=ABORT step=${jewelTeleportStep.name} reason=$reason")
-        jewelRetryBlocked = reason != "REVIVE_SEQ" && reason != "JEWEL_MODE_DISABLED"
         resetJewelTeleportState()
         swordHoldKeepAlive = false
         swarmEnterStreak = 0
@@ -1376,7 +1379,6 @@ class AutomationController(
         }
         if (jewelTeleportStep != JewelTeleportStep.NONE && roi.retornarAquiVisible) {
             abortJewelTeleport("REVIVE_SEQ")
-            jewelRetryBlocked = false
         }
 
         // Se não estivermos aguardando tela de carregamento pós-revive e o frame estiver preto, apenas aguarda
@@ -1673,7 +1675,6 @@ class AutomationController(
                 } else {
                     arrowAppearFailures += 1
                     val failCount = arrowAppearFailures
-                    stoneAttackStartedAtMs = 0L
                     noTargetAttempts += 1
                     if (noTargetStartedAtMs == 0L) {
                         noTargetStartedAtMs = now
@@ -1760,16 +1761,30 @@ class AutomationController(
                     val timeoutSec = arrowTimeoutSec.coerceIn(MIN_ARROW_TIMEOUT_SEC, timeoutMaxSec)
                     val timeoutLimitMs = timeoutSec * 1000L
                     val elapsedMs = (now - waitArrowGoneStartedAtMs).coerceAtLeast(0L)
-                    if (stoneAttackStartedAtMs <= 0L) {
-                        stoneAttackStartedAtMs = now
-                    }
-                    val stoneLockElapsedMs = (now - stoneAttackStartedAtMs).coerceAtLeast(0L)
 
-                    if (!jewelModeEnabled && stoneLockElapsedMs >= NORMAL_RETURN_AFTER_STONE_LOCK_MS) {
+                    if (elapsedMs >= timeoutLimitMs) {
+                        val modeName = if (jewelModeEnabled) "JEWEL" else "NORMAL"
+                        Log.i(TAG, "[AUTO] STONE_TIMEOUT_ARROW_PERSIST (mode=$modeName)")
+                        interruptRoamStickImmediate("STONE_TIMEOUT_ARROW_PERSIST")
+                        interruptSwordHoldImmediate("STONE_TIMEOUT_ARROW_PERSIST")
+
+                        if (jewelModeEnabled) {
+                            startJewelTeleport(now)
+                            return evaluateJewelTeleport(
+                                currentMode = currentMode,
+                                a11y = a11y,
+                                roi = roi,
+                                now = now,
+                                screenW = screenW,
+                                screenH = screenH,
+                                overlayBoundsOnScreen = overlayBoundsOnScreen
+                            )
+                        }
+
                         startPostMoveBuffSeq(
                             origin = "NORMAL_RETURN",
                             now = now,
-                            step = PostMoveBuffStep.NORMAL_RETURN_PREPARING
+                            step = PostMoveBuffStep.NORMAL_RETURN_SCROLL_PREPARING
                         )
                         return runPostMoveMountBuffSeq(
                             currentMode = currentMode,
@@ -1780,30 +1795,6 @@ class AutomationController(
                             screenH = screenH,
                             overlayBoundsOnScreen = overlayBoundsOnScreen
                         )
-                    } else if (elapsedMs >= timeoutLimitMs) {
-                        if (jewelModeEnabled && !jewelRetryBlocked) {
-                            startJewelTeleport(now)
-                            evaluateJewelTeleport(
-                                currentMode = currentMode,
-                                a11y = a11y,
-                                roi = roi,
-                                now = now,
-                                screenW = screenW,
-                                screenH = screenH,
-                                overlayBoundsOnScreen = overlayBoundsOnScreen
-                            )
-                        } else {
-                            executeArrowTimeoutRetry(
-                                currentMode = currentMode,
-                                a11y = a11y,
-                                roi = roi,
-                                screenW = screenW,
-                                screenH = screenH,
-                                timeoutSec = timeoutSec,
-                                elapsedMs = elapsedMs,
-                                overlayBoundsOnScreen = overlayBoundsOnScreen
-                            )
-                        }
                     } else {
                         logTargetMode(
                             state = TargetAttackState.WAIT_ARROW_GONE,
@@ -1853,8 +1844,6 @@ class AutomationController(
                         waitArrowGoneStartedAtMs = 0L
                         arrowGoneStreak = 0
                         arrowAppearFailures = 0
-                        stoneAttackStartedAtMs = 0L
-                        jewelRetryBlocked = false
                         targetState = TargetAttackState.CLICK_TARGET_BTN
                         executeClickTargetBtn(
                             currentMode = currentMode,
@@ -1878,7 +1867,6 @@ class AutomationController(
         jewelUiCandidateSignature = intArrayOf()
         jewelUiChangeStreak = 0
         jewelTeleportEnabledStreak = 0
-        jewelRetryBlocked = true
         interruptRoamStickImmediate("MODO_JOIA_TELEPORT")
         interruptSwordHoldImmediate("MODO_JOIA_TELEPORT")
         resetTargetStateMachine()
@@ -2215,12 +2203,12 @@ class AutomationController(
         }
 
         return when (postMoveBuffStep) {
-            PostMoveBuffStep.NORMAL_RETURN_PREPARING -> dispatchPostMoveTap(
+            PostMoveBuffStep.NORMAL_RETURN_SCROLL_PREPARING -> dispatchPostMoveTap(
                 currentMode = currentMode,
                 a11y = a11y,
-                label = "NORMAL_RETURN",
-                candidates = RETORNAR_AQUI_CANDIDATES,
-                fallbackPreview = RETORNAR_AQUI_X_FRAC to RETORNAR_AQUI_Y_FRAC,
+                label = "NORMAL_RETURN_SCROLL",
+                candidates = NORMAL_RETURN_CANDIDATES,
+                fallbackPreview = NORMAL_RETURN_X_FRAC to NORMAL_RETURN_Y_FRAC,
                 nextStep = PostMoveBuffStep.WAIT_MOVE_SETTLE,
                 waitAfterMs = JEWEL_RESUME_WAIT_MS,
                 screenW = screenW,
@@ -2484,10 +2472,8 @@ class AutomationController(
         swarmExitClearStreak = 0
         swarmNextTargetProbeAtMs = 0L
         swordHoldStartedAtMs = 0L
-        stoneAttackStartedAtMs = 0L
         tapCount = 0
         lastTapSummary = "--"
-        jewelRetryBlocked = false
         cameraSettleUntilMs = SystemClock.elapsedRealtime() + REVIVE_POST_BUFF_SETTLE_MS
         Log.i(TAG, "[AUTO] POST_MOVE_BUFF_DONE origem=$origin")
         if (origin == "JEWEL_TP") {
@@ -4014,9 +4000,6 @@ class AutomationController(
 
         val (attackArrowX, attackArrowY) = safePt
         val now = SystemClock.elapsedRealtime()
-        if (stoneAttackStartedAtMs <= 0L) {
-            stoneAttackStartedAtMs = now
-        }
         gestureStartedAtMs = now
         gestureInFlight = true
 
@@ -4062,7 +4045,6 @@ class AutomationController(
         waitArrowGoneStartedAtMs = now
         lastArrowClickAtMs = now
         arrowClickGraceUntilMs = now + SWARM_ARROW_CLICK_GRACE_MS
-        jewelRetryBlocked = false
         targetState = TargetAttackState.WAIT_ARROW_GONE
         tapCount += 1
         lastTapSummary = "#$tapCount SETA(${attackArrowX.toInt()},${attackArrowY.toInt()})"
@@ -4077,134 +4059,6 @@ class AutomationController(
             mode = currentMode,
             action = "TAP",
             reason = "CLICK_ATTACK_ARROW",
-            crosshairState = CrosshairState.HIDDEN,
-            targetX = attackArrowX,
-            targetY = attackArrowY,
-            targetConf = roi.greenRatio,
-            tapCount = tapCount,
-            lastTapSummary = lastTapSummary,
-            a11yActive = true
-        )
-    }
-
-    private fun executeArrowTimeoutRetry(
-        currentMode: AutoMode,
-        a11y: PocAccessibilityService,
-        roi: GreenArrowRoiResult,
-        screenW: Int,
-        screenH: Int,
-        timeoutSec: Int,
-        elapsedMs: Long,
-        overlayBoundsOnScreen: RectF
-    ): AutoDecision {
-        if (gestureInFlight || swordHoldInFlight || a11y.isContinuousHoldRunning()) {
-            logTargetMode(
-                state = TargetAttackState.WAIT_ARROW_GONE,
-                roi = roi,
-                extra = "action=SKIP reason=GESTURE_IN_FLIGHT_RETRY elapsedMs=$elapsedMs"
-            )
-            return AutoDecision(
-                mode = currentMode,
-                action = "SKIP",
-                reason = "GESTURE_IN_FLIGHT",
-                crosshairState = CrosshairState.HIDDEN,
-                targetX = ATTACK_ARROW_X_FRAC * screenW,
-                targetY = ATTACK_ARROW_Y_FRAC * screenH,
-                targetConf = roi.greenRatio,
-                tapCount = tapCount,
-                lastTapSummary = lastTapSummary,
-                a11yActive = true
-            )
-        }
-
-        val safePt = resolveSafeTapPoint(screenW, screenH, overlayBoundsOnScreen, ATTACK_ARROW_CANDIDATES)
-        if (safePt == null) {
-            logTargetMode(
-                state = TargetAttackState.WAIT_ARROW_GONE,
-                roi = roi,
-                extra = "action=SKIP reason=HUD_OVER_ATTACK_ARROW_TIMEOUT elapsedMs=$elapsedMs"
-            )
-            return AutoDecision(
-                mode = currentMode,
-                action = "SKIP",
-                reason = "HUD_OVER_ATTACK_ARROW",
-                crosshairState = CrosshairState.HIDDEN,
-                targetX = ATTACK_ARROW_X_FRAC * screenW,
-                targetY = ATTACK_ARROW_Y_FRAC * screenH,
-                targetConf = roi.greenRatio,
-                tapCount = tapCount,
-                lastTapSummary = lastTapSummary,
-                a11yActive = true
-            )
-        }
-
-        val (attackArrowX, attackArrowY) = safePt
-        val now = SystemClock.elapsedRealtime()
-        gestureStartedAtMs = now
-        gestureInFlight = true
-        cameraSettleUntilMs = now + SHORT_TAP_DURATION_MS + ARROW_RETRY_SETTLE_MS
-
-        val dispatched = a11y.dispatchTapGesture(
-            x = attackArrowX,
-            y = attackArrowY,
-            durationMs = SHORT_TAP_DURATION_MS,
-            callbackHandler = callbackHandler
-        ) { completed ->
-            onArrowTimeoutRetryFinished(
-                completed = completed,
-                x = attackArrowX,
-                y = attackArrowY
-            )
-        }
-
-        if (!dispatched) {
-            gestureInFlight = false
-            gestureStartedAtMs = 0L
-            cameraSettleUntilMs = 0L
-            logTargetMode(
-                state = TargetAttackState.WAIT_ARROW_GONE,
-                roi = roi,
-                extra = "action=SKIP reason=RETRY_DISPATCH_REJECTED elapsedMs=$elapsedMs"
-            )
-            return AutoDecision(
-                mode = currentMode,
-                action = "SKIP",
-                reason = "DISPATCH_REJECTED",
-                crosshairState = CrosshairState.BLOCKED_NO_A11Y,
-                targetX = attackArrowX,
-                targetY = attackArrowY,
-                targetConf = roi.greenRatio,
-                tapCount = tapCount,
-                lastTapSummary = lastTapSummary,
-                a11yActive = true
-            )
-        }
-
-        waitArrowGoneStartedAtMs = 0L
-        lastArrowClickAtMs = now
-        arrowClickGraceUntilMs = now + SWARM_ARROW_CLICK_GRACE_MS
-        arrowGoneStreak = 0
-        arrowAppearFailures = 0
-        targetState = TargetAttackState.CLICK_TARGET_BTN
-        tapCount += 1
-        lastTapSummary = "#$tapCount RETRY(${attackArrowX.toInt()},${attackArrowY.toInt()})"
-
-        Log.i(
-            TAG,
-            "[AUTO] ARROW_TIMEOUT_RETRY sec=$timeoutSec elapsedMs=$elapsedMs " +
-                "x=${attackArrowX.toInt()} y=${attackArrowY.toInt()} " +
-                "dur=${SHORT_TAP_DURATION_MS}ms settle=${ARROW_RETRY_SETTLE_MS}ms next=CLICK_TARGET_BTN"
-        )
-        logTargetMode(
-            state = TargetAttackState.WAIT_ARROW_GONE,
-            roi = roi,
-            extra = "action=ARROW_TIMEOUT_RETRY sec=$timeoutSec elapsedMs=$elapsedMs next=CLICK_TARGET_BTN"
-        )
-
-        return AutoDecision(
-            mode = currentMode,
-            action = "TAP",
-            reason = "ARROW_TIMEOUT_RETRY_${timeoutSec}S",
             crosshairState = CrosshairState.HIDDEN,
             targetX = attackArrowX,
             targetY = attackArrowY,
@@ -4239,28 +4093,6 @@ class AutomationController(
             TAG,
             "[AUTO] mode=${mode.name} action=${if (completed) "TAP_DONE" else "TAP_CANCELLED"} " +
                 "reason=${label}_${SHORT_TAP_DURATION_MS}MS x=${x.toInt()} y=${y.toInt()}"
-        )
-    }
-
-    @Synchronized
-    private fun onArrowTimeoutRetryFinished(
-        completed: Boolean,
-        x: Float,
-        y: Float
-    ) {
-        val finishedAt = SystemClock.elapsedRealtime()
-        gestureInFlight = false
-        gestureStartedAtMs = 0L
-        cameraSettleUntilMs = if (mode == AutoMode.LIVE_SINGLE_TAP && reviveStep == ReviveStep.NONE) {
-            finishedAt + ARROW_RETRY_SETTLE_MS
-        } else {
-            0L
-        }
-        Log.i(
-            TAG,
-            "[AUTO] mode=${mode.name} action=${if (completed) "TAP_DONE" else "TAP_CANCELLED"} " +
-                "reason=ARROW_TIMEOUT_RETRY_${SHORT_TAP_DURATION_MS}MS x=${x.toInt()} y=${y.toInt()} " +
-                "settle=${ARROW_RETRY_SETTLE_MS}ms"
         )
     }
 
