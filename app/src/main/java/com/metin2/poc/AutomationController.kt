@@ -143,7 +143,7 @@ class AutomationController(
         private const val JEWEL_RING_Y_FRAC = 0.805f
         private const val JEWEL_SELECT_X_FRAC = 0.405f
         private const val JEWEL_SELECT_Y_FRAC = 0.525f
-        private const val JEWEL_TELEPORT_X_FRAC = 0.855f
+        private const val JEWEL_TELEPORT_X_FRAC = 0.845f
         private const val JEWEL_TELEPORT_Y_FRAC = 0.875f
         private val JEWEL_RING_CANDIDATES = arrayOf(
             JEWEL_RING_X_FRAC to JEWEL_RING_Y_FRAC,
@@ -161,10 +161,10 @@ class AutomationController(
         )
         private val JEWEL_TELEPORT_CANDIDATES = arrayOf(
             JEWEL_TELEPORT_X_FRAC to JEWEL_TELEPORT_Y_FRAC,
-            0.825f to 0.875f,
-            0.885f to 0.875f,
-            0.855f to 0.855f,
-            0.855f to 0.895f
+            0.810f to 0.875f,
+            0.880f to 0.875f,
+            0.845f to 0.855f,
+            0.845f to 0.895f
         )
         private const val JEWEL_UI_SIGNATURE_COLUMNS = 8
         private const val JEWEL_UI_SIGNATURE_ROWS = 6
@@ -174,7 +174,9 @@ class AutomationController(
         private const val JEWEL_PORTAL_TIMEOUT_MS = 2_500L
         private const val JEWEL_TELEPORT_TIMEOUT_MS = 4_000L
         private const val JEWEL_TELEPORT_CONFIRM_TIMEOUT_MS = 8_000L
+        private const val JEWEL_TELEPORT_RETRY_DELAY_MS = 250L
         private const val JEWEL_RESUME_WAIT_MS = 5_000L
+        private var lastTeleportButtonDiagnosticAtMs = 0L
         private const val FULL_MAP_CLOSE_X_FRAC = 0.978f
         private const val FULL_MAP_CLOSE_Y_FRAC = 0.068f
         private const val FULL_MAP_CLOSE_SETTLE_MS = 500L
@@ -835,13 +837,19 @@ class AutomationController(
             imgH: Int
         ): Pair<Float, Float>? {
             val step = 3
-            val x0 = (0.70f * imgW).toInt()
-            val x1 = (0.98f * imgW).toInt()
-            val y0 = (0.70f * imgH).toInt()
-            val y1 = (0.96f * imgH).toInt()
+            val x0 = (0.73f * imgW).toInt()
+            val x1 = (0.96f * imgW).toInt()
+            val y0 = (0.82f * imgH).toInt()
+            val y1 = (0.93f * imgH).toInt()
+            val diagnosticX0 = (0.74f * imgW).toInt()
+            val diagnosticX1 = (0.94f * imgW).toInt()
+            val diagnosticY0 = (0.83f * imgH).toInt()
+            val diagnosticY1 = (0.92f * imgH).toInt()
             val columns = ((x1 - x0 + step - 1) / step).coerceAtLeast(1)
             val rows = ((y1 - y0 + step - 1) / step).coerceAtLeast(1)
             val green = BooleanArray(columns * rows)
+            var greenSamples = 0
+            var sampledPixels = 0
 
             for (row in 0 until rows) {
                 val y = y0 + row * step
@@ -854,12 +862,23 @@ class AutomationController(
                         val red = buf.get(offset).toInt() and 0xFF
                         val greenValue = buf.get(offset + 1).toInt() and 0xFF
                         val blue = buf.get(offset + 2).toInt() and 0xFF
-                        green[row * columns + column] =
-                            greenValue > GREEN_MIN_G &&
-                                greenValue > red + GREEN_DOMINANCE_DELTA &&
-                                greenValue > blue + GREEN_DOMINANCE_DELTA
+                        val isOliveGreen = greenValue >= 40 &&
+                            greenValue >= red + 4 &&
+                            greenValue >= blue + 6
+                        green[row * columns + column] = isOliveGreen
+                        if (x in diagnosticX0 until diagnosticX1 &&
+                            y in diagnosticY0 until diagnosticY1
+                        ) {
+                            sampledPixels++
+                            if (isOliveGreen) greenSamples++
+                        }
                     }
                 }
+            }
+            val greenRatio = if (sampledPixels > 0) {
+                greenSamples.toFloat() / sampledPixels
+            } else {
+                0f
             }
 
             val visited = BooleanArray(green.size)
@@ -912,13 +931,18 @@ class AutomationController(
 
                 val componentW = right - left + 1
                 val componentH = bottom - top + 1
-                val aspectRatio = componentW.toFloat() / componentH.coerceAtLeast(1)
+                val componentWidthPx = componentW * step
+                val componentHeightPx = componentH * step
+                val widthFrac = componentWidthPx.toFloat() / imgW
+                val heightFrac = componentHeightPx.toFloat() / imgH
+                val aspectRatio = componentWidthPx.toFloat() / componentHeightPx.coerceAtLeast(1)
                 val boundingArea = componentW * componentH
-                if (componentW in 20..70 && componentH in 5..24 &&
-                    aspectRatio in 1.8f..7.0f &&
-                    area >= 120 && area.toFloat() / boundingArea >= 0.35f &&
-                    (x0 + ((left + right) / 2f) * step) / imgW in 0.70f..0.98f &&
-                    (y0 + ((top + bottom) / 2f) * step) / imgH in 0.70f..0.96f &&
+                val minComponentPixels = (green.size * 0.015f).toInt().coerceAtLeast(30)
+                if (widthFrac in 0.08f..0.23f &&
+                    heightFrac in 0.018f..0.11f &&
+                    aspectRatio in 1.8f..8.0f &&
+                    area >= minComponentPixels &&
+                    area.toFloat() / boundingArea >= 0.12f &&
                     area > bestArea
                 ) {
                     bestArea = area
@@ -929,10 +953,24 @@ class AutomationController(
                 }
             }
 
-            if (bestArea == 0) return null
-            val centerX = x0 + ((bestLeft + bestRight) / 2f) * step
-            val centerY = y0 + ((bestTop + bestBottom) / 2f) * step
-            return (centerX / imgW) to (centerY / imgH)
+            val detected = if (bestArea == 0) {
+                null
+            } else {
+                val centerX = x0 + ((bestLeft + bestRight) / 2f) * step
+                val centerY = y0 + ((bestTop + bestBottom) / 2f) * step
+                (centerX / imgW) to (centerY / imgH)
+            }
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastTeleportButtonDiagnosticAtMs >= 1_000L) {
+                lastTeleportButtonDiagnosticAtMs = now
+                Log.d(
+                    TAG,
+                    "[AUTO] JEWEL_TP_GREEN_RATIO box=0.74..0.94,0.83..0.92 " +
+                        "ratio=$greenRatio samples=$greenSamples/$sampledPixels " +
+                        "detected=${detected != null} center=${detected ?: "none"}"
+                )
+            }
+            return detected
         }
     }
 
@@ -1068,6 +1106,9 @@ class AutomationController(
     private var jewelTeleportConfirmCandidateSignature: IntArray = intArrayOf()
     private var jewelTeleportConfirmStreak: Int = 0
     private var jewelLastFrameReadAtMs: Long = 0L
+    private var jewelTeleportTapCandidates: Array<Pair<Float, Float>> = emptyArray()
+    private var jewelTeleportTapAttemptIndex: Int = 0
+    private var jewelTeleportRetryAtMs: Long = 0L
     private var jewelTapInFlight: Boolean = false
 
     init {
@@ -1197,6 +1238,9 @@ class AutomationController(
         jewelTeleportConfirmCandidateSignature = intArrayOf()
         jewelTeleportConfirmStreak = 0
         jewelLastFrameReadAtMs = 0L
+        jewelTeleportTapCandidates = emptyArray()
+        jewelTeleportTapAttemptIndex = 0
+        jewelTeleportRetryAtMs = 0L
     }
 
     private fun resetPostMoveBuffState() {
@@ -2037,6 +2081,9 @@ class AutomationController(
         jewelTeleportConfirmCandidateSignature = intArrayOf()
         jewelTeleportConfirmStreak = 0
         jewelLastFrameReadAtMs = 0L
+        jewelTeleportTapCandidates = emptyArray()
+        jewelTeleportTapAttemptIndex = 0
+        jewelTeleportRetryAtMs = 0L
         interruptRoamStickImmediate("MODO_JOIA_TELEPORT")
         interruptSwordHoldImmediate("MODO_JOIA_TELEPORT")
         resetTargetStateMachine()
@@ -2074,21 +2121,29 @@ class AutomationController(
         val isNewJewelFrame = roi.frameReadAtMs > 0L &&
             roi.frameReadAtMs != jewelLastFrameReadAtMs
         if (isNewJewelFrame) jewelLastFrameReadAtMs = roi.frameReadAtMs
+        if (jewelTeleportStep == JewelTeleportStep.WAIT_TELEPORT_CONFIRM &&
+            now >= jewelStepDeadlineMs
+        ) {
+            val portalStillVisible = roi.jewelUiSignature.size == jewelTeleportPortalSignature.size &&
+                jewelTeleportPortalSignature.isNotEmpty() &&
+                !hasJewelUiChanged(jewelTeleportPortalSignature, roi.jewelUiSignature)
+            if (portalStillVisible && scheduleNextJewelTeleportTapRetry("PORTAL_CLOSE_NOT_CONFIRMED")) {
+                return decision("JEWEL_RETRY_TELEPORT_TAP")
+            }
+            abortJewelTeleportNotClicked("PORTAL_CLOSE_NOT_CONFIRMED")
+            return decision("JEWEL_ABORT_PORTAL_CLOSE_NOT_CONFIRMED")
+        }
         if (now >= jewelStepDeadlineMs &&
             (jewelTeleportStep == JewelTeleportStep.PREPARING ||
                 jewelTeleportStep == JewelTeleportStep.WAIT_PORTAL_SCREEN ||
-                jewelTeleportStep == JewelTeleportStep.WAIT_TELEPORT_BUTTON ||
-                jewelTeleportStep == JewelTeleportStep.WAIT_TELEPORT_CONFIRM)
+                jewelTeleportStep == JewelTeleportStep.WAIT_TELEPORT_BUTTON)
         ) {
             val reason = when (jewelTeleportStep) {
                 JewelTeleportStep.PREPARING -> "RELEASE_TIMEOUT"
                 JewelTeleportStep.WAIT_PORTAL_SCREEN -> "PORTAL_NOT_OPEN"
-                JewelTeleportStep.WAIT_TELEPORT_BUTTON -> "TELEPORT_NOT_CLICKED_BUTTON_TIMEOUT"
-                else -> "PORTAL_CLOSE_NOT_CONFIRMED"
+                else -> "TELEPORT_NOT_CLICKED_BUTTON_TIMEOUT"
             }
-            if (jewelTeleportStep == JewelTeleportStep.WAIT_TELEPORT_BUTTON ||
-                jewelTeleportStep == JewelTeleportStep.WAIT_TELEPORT_CONFIRM
-            ) {
+            if (jewelTeleportStep == JewelTeleportStep.WAIT_TELEPORT_BUTTON) {
                 abortJewelTeleportNotClicked(reason)
             } else {
                 abortJewelTeleport(reason)
@@ -2167,46 +2222,52 @@ class AutomationController(
             }
 
             JewelTeleportStep.WAIT_TELEPORT_BUTTON -> {
-                val selectionChanged = roi.jewelUiSignature.size == jewelUiBaseline.size &&
-                    jewelUiBaseline.isNotEmpty() &&
-                    hasJewelUiChanged(jewelUiBaseline, roi.jewelUiSignature)
-                if (isNewJewelFrame && selectionChanged) {
-                    val candidateStable = jewelUiCandidateSignature.size == roi.jewelUiSignature.size &&
-                        !hasJewelUiChanged(jewelUiCandidateSignature, roi.jewelUiSignature)
-                    jewelTeleportSelectionStreak =
-                        if (candidateStable) jewelTeleportSelectionStreak + 1 else 1
-                    jewelUiCandidateSignature = roi.jewelUiSignature.copyOf()
+                if (now < jewelTeleportRetryAtMs) {
+                    decision("JEWEL_WAIT_TELEPORT_RETRY")
                 } else {
-                    if (isNewJewelFrame) {
+                    jewelTeleportRetryAtMs = 0L
+                    val selectionChanged = roi.jewelUiSignature.size == jewelUiBaseline.size &&
+                        jewelUiBaseline.isNotEmpty() &&
+                        hasJewelUiChanged(jewelUiBaseline, roi.jewelUiSignature)
+                    if (isNewJewelFrame && selectionChanged) {
+                        val candidateStable = jewelUiCandidateSignature.size == roi.jewelUiSignature.size &&
+                            !hasJewelUiChanged(jewelUiCandidateSignature, roi.jewelUiSignature)
+                        jewelTeleportSelectionStreak =
+                            if (candidateStable) jewelTeleportSelectionStreak + 1 else 1
+                        jewelUiCandidateSignature = roi.jewelUiSignature.copyOf()
+                    } else if (isNewJewelFrame) {
                         jewelTeleportSelectionStreak = 0
                         jewelUiCandidateSignature = intArrayOf()
                     }
-                }
-                if (jewelTeleportSelectionStreak >= JEWEL_UI_CHANGE_CONFIRM_READINGS) {
-                    val detectedButtonIsInExpectedArea =
-                        roi.teleportButtonXFrac in 0.825f..0.885f &&
-                            roi.teleportButtonYFrac in 0.855f..0.895f
-                    val detectedButton: Array<Pair<Float, Float>> =
-                        if (roi.teleportButtonEnabled && detectedButtonIsInExpectedArea) {
-                            arrayOf(roi.teleportButtonXFrac to roi.teleportButtonYFrac)
-                        } else {
-                            emptyArray()
+                    if (jewelTeleportSelectionStreak >= JEWEL_UI_CHANGE_CONFIRM_READINGS) {
+                        if (jewelTeleportTapCandidates.isEmpty()) {
+                            val detectedButtonIsInExpectedArea =
+                                roi.teleportButtonXFrac in 0.73f..0.96f &&
+                                    roi.teleportButtonYFrac in 0.82f..0.93f
+                            val detectedButton: Array<Pair<Float, Float>> =
+                                if (roi.teleportButtonEnabled && detectedButtonIsInExpectedArea) {
+                                    arrayOf(roi.teleportButtonXFrac to roi.teleportButtonYFrac)
+                                } else {
+                                    emptyArray()
+                                }
+                            jewelTeleportTapCandidates =
+                                (detectedButton + JEWEL_TELEPORT_CANDIDATES).distinct().toTypedArray()
+                            jewelTeleportTapAttemptIndex = 0
+                            jewelTeleportPortalSignature = roi.jewelUiSignature.copyOf()
+                            jewelTeleportConfirmCandidateSignature = intArrayOf()
+                            jewelTeleportConfirmStreak = 0
                         }
-                    jewelTeleportPortalSignature = roi.jewelUiSignature.copyOf()
-                    jewelTeleportConfirmCandidateSignature = intArrayOf()
-                    jewelTeleportConfirmStreak = 0
-                    dispatchJewelTap(
-                        step = JewelTeleportStep.WAIT_TELEPORT_TAP,
-                        label = "JEWEL_TP_TAP",
-                        candidates = detectedButton + JEWEL_TELEPORT_CANDIDATES,
-                        screenW = screenW,
-                        screenH = screenH,
-                        overlayBoundsOnScreen = overlayBoundsOnScreen,
-                        a11y = a11y,
-                        roi = roi
-                    )
-                } else {
-                    decision("JEWEL_WAIT_TELEPORT_ENABLED")
+                        dispatchNextJewelTeleportTap(
+                            currentMode = currentMode,
+                            a11y = a11y,
+                            roi = roi,
+                            screenW = screenW,
+                            screenH = screenH,
+                            overlayBoundsOnScreen = overlayBoundsOnScreen
+                        )
+                    } else {
+                        decision("JEWEL_WAIT_TELEPORT_ENABLED")
+                    }
                 }
             }
 
@@ -2216,7 +2277,10 @@ class AutomationController(
                         jewelTeleportPortalSignature.size == roi.jewelUiSignature.size
                 val portalUiChanged = validSignature &&
                     hasJewelUiChanged(jewelTeleportPortalSignature, roi.jewelUiSignature)
-                if (isNewJewelFrame && portalUiChanged && !roi.teleportButtonEnabled) {
+                val detectedButtonStillPresent = roi.teleportButtonEnabled &&
+                    roi.teleportButtonXFrac in 0.73f..0.96f &&
+                    roi.teleportButtonYFrac in 0.82f..0.93f
+                if (isNewJewelFrame && portalUiChanged && !detectedButtonStillPresent) {
                     val candidateStable =
                         jewelTeleportConfirmCandidateSignature.size == roi.jewelUiSignature.size &&
                             !hasJewelUiChanged(jewelTeleportConfirmCandidateSignature, roi.jewelUiSignature)
@@ -2264,6 +2328,74 @@ class AutomationController(
         }
     }
 
+    private fun dispatchNextJewelTeleportTap(
+        currentMode: AutoMode,
+        a11y: PocAccessibilityService,
+        roi: GreenArrowRoiResult,
+        screenW: Int,
+        screenH: Int,
+        overlayBoundsOnScreen: RectF
+    ): AutoDecision {
+        while (jewelTeleportTapAttemptIndex < jewelTeleportTapCandidates.size) {
+            val candidate = jewelTeleportTapCandidates[jewelTeleportTapAttemptIndex]
+            val safePoint = resolveSafeTapPoint(
+                screenW,
+                screenH,
+                overlayBoundsOnScreen,
+                arrayOf(candidate)
+            )
+            if (safePoint == null) {
+                Log.w(
+                    TAG,
+                    "[AUTO] JEWEL_TP_CANDIDATE_BLOCKED " +
+                        "attempt=${jewelTeleportTapAttemptIndex + 1}/${jewelTeleportTapCandidates.size}"
+                )
+                jewelTeleportTapAttemptIndex++
+                continue
+            }
+            jewelTeleportRetryAtMs = 0L
+            return dispatchJewelTap(
+                step = JewelTeleportStep.WAIT_TELEPORT_TAP,
+                label = "JEWEL_TP_TAP",
+                candidates = arrayOf(candidate),
+                screenW = screenW,
+                screenH = screenH,
+                overlayBoundsOnScreen = overlayBoundsOnScreen,
+                a11y = a11y,
+                roi = roi
+            )
+        }
+
+        abortJewelTeleportNotClicked("NO_SAFE_TELEPORT_CANDIDATE")
+        return AutoDecision(
+            mode = currentMode,
+            action = "SKIP",
+            reason = "JEWEL_TP_ABORT_NO_SAFE_CANDIDATE",
+            crosshairState = CrosshairState.HIDDEN,
+            tapCount = tapCount,
+            lastTapSummary = lastTapSummary,
+            a11yActive = true
+        )
+    }
+
+    private fun scheduleNextJewelTeleportTapRetry(reason: String): Boolean {
+        val nextIndex = jewelTeleportTapAttemptIndex + 1
+        if (nextIndex >= jewelTeleportTapCandidates.size) return false
+
+        jewelTeleportTapAttemptIndex = nextIndex
+        jewelTeleportStep = JewelTeleportStep.WAIT_TELEPORT_BUTTON
+        val now = SystemClock.elapsedRealtime()
+        jewelTeleportRetryAtMs = now + JEWEL_TELEPORT_RETRY_DELAY_MS
+        jewelStepDeadlineMs = now + JEWEL_TELEPORT_TIMEOUT_MS
+        jewelTeleportSelectionStreak = JEWEL_UI_CHANGE_CONFIRM_READINGS
+        Log.w(
+            TAG,
+            "[AUTO] JEWEL_TP_RETRY_TELEPORT " +
+                "attempt=${jewelTeleportTapAttemptIndex + 1}/${jewelTeleportTapCandidates.size} reason=$reason"
+        )
+        return true
+    }
+
     private fun dispatchJewelTap(
         step: JewelTeleportStep,
         label: String,
@@ -2276,15 +2408,17 @@ class AutomationController(
     ): AutoDecision {
         val safePoint = resolveSafeTapPoint(screenW, screenH, overlayBoundsOnScreen, candidates)
         if (safePoint == null) {
-            if (step == JewelTeleportStep.WAIT_TELEPORT_TAP) {
+            val retryScheduled = step == JewelTeleportStep.WAIT_TELEPORT_TAP &&
+                scheduleNextJewelTeleportTapRetry("HUD_OVER_BUTTON")
+            if (step == JewelTeleportStep.WAIT_TELEPORT_TAP && !retryScheduled) {
                 abortJewelTeleportNotClicked("HUD_OVER_BUTTON")
-            } else {
+            } else if (step != JewelTeleportStep.WAIT_TELEPORT_TAP) {
                 abortJewelTeleport("HUD_OVER_${label}")
             }
             return AutoDecision(
                 mode = mode,
                 action = "SKIP",
-                reason = "JEWEL_ABORT_HUD_OVER_${label}",
+                reason = if (retryScheduled) "JEWEL_RETRY_TELEPORT_TAP" else "JEWEL_ABORT_HUD_OVER_${label}",
                 crosshairState = CrosshairState.HIDDEN,
                 tapCount = tapCount,
                 lastTapSummary = lastTapSummary,
@@ -2310,15 +2444,17 @@ class AutomationController(
             jewelTapInFlight = false
             gestureInFlight = false
             gestureStartedAtMs = 0L
-            if (step == JewelTeleportStep.WAIT_TELEPORT_TAP) {
+            val retryScheduled = step == JewelTeleportStep.WAIT_TELEPORT_TAP &&
+                scheduleNextJewelTeleportTapRetry("DISPATCH_REJECTED")
+            if (step == JewelTeleportStep.WAIT_TELEPORT_TAP && !retryScheduled) {
                 abortJewelTeleportNotClicked("DISPATCH_REJECTED")
-            } else {
+            } else if (step != JewelTeleportStep.WAIT_TELEPORT_TAP) {
                 abortJewelTeleport("${label}_DISPATCH_REJECTED")
             }
             return AutoDecision(
                 mode = mode,
                 action = "SKIP",
-                reason = "JEWEL_ABORT_DISPATCH_REJECTED",
+                reason = if (retryScheduled) "JEWEL_RETRY_TELEPORT_TAP" else "JEWEL_ABORT_DISPATCH_REJECTED",
                 crosshairState = CrosshairState.BLOCKED_NO_A11Y,
                 targetX = x,
                 targetY = y,
@@ -2360,9 +2496,14 @@ class AutomationController(
         if (jewelTeleportStep != dispatchedStep) return
         if (!completed || mode != AutoMode.LIVE_SINGLE_TAP || !jewelModeEnabled) {
             val reason = if (completed) "MODE_CHANGED_DURING_TAP" else "GESTURE_CANCELLED"
-            if (dispatchedStep == JewelTeleportStep.WAIT_TELEPORT_TAP && !completed) {
+            val retryScheduled = dispatchedStep == JewelTeleportStep.WAIT_TELEPORT_TAP &&
+                !completed &&
+                mode == AutoMode.LIVE_SINGLE_TAP &&
+                jewelModeEnabled &&
+                scheduleNextJewelTeleportTapRetry(reason)
+            if (dispatchedStep == JewelTeleportStep.WAIT_TELEPORT_TAP && !completed && !retryScheduled) {
                 abortJewelTeleportNotClicked(reason)
-            } else {
+            } else if (!retryScheduled) {
                 abortJewelTeleport(reason)
             }
             return
