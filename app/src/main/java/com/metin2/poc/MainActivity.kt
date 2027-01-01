@@ -1,100 +1,104 @@
 package com.metin2.poc
 
 import android.app.Activity
+import android.content.Intent
 import android.graphics.Color
+import android.net.Uri
 import android.os.Bundle
-import android.util.DisplayMetrics
-import android.util.Log
+import android.provider.Settings
 import android.view.Gravity
-import android.view.MotionEvent
-import android.view.View
+import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
-import java.util.Locale
-import kotlin.math.roundToInt
 
 class MainActivity : Activity() {
 
-    private lateinit var touchResult: TextView
+    private lateinit var status: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        hideSystemBars()
-
-        val (width, height) = realScreenSize()
-        val heading = TextView(this).apply {
-            text = "XY Probe — captura de toque em paisagem"
-            textSize = 23f
+        status = TextView(this).apply {
+            textSize = 16f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
-        }
-        val instructions = TextView(this).apply {
-            text = "Toque em qualquer ponto. Coordenadas e frações aparecem abaixo e no Logcat (tag XY_PROBE)."
-            textSize = 16f
-            setTextColor(Color.LTGRAY)
-            gravity = Gravity.CENTER
-            setPadding(0, 20, 0, 32)
-        }
-        touchResult = TextView(this).apply {
-            text = "Tela real: w=$width px, h=$height px\nAguardando toque..."
-            textSize = 20f
-            setTextColor(Color.rgb(104, 220, 180))
-            gravity = Gravity.CENTER
+            setPadding(24, 16, 24, 24)
         }
 
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setPadding(32, 24, 32, 24)
+            setPadding(28, 24, 28, 24)
             setBackgroundColor(Color.rgb(18, 22, 28))
-            addView(heading)
-            addView(instructions)
-            addView(touchResult)
+            addView(TextView(this@MainActivity).apply {
+                text = "XY Touch Probe"
+                textSize = 26f
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+            })
+            addView(status)
+            addButton("Permitir overlay flutuante") { requestOverlayPermission() }
+            addButton("Habilitar inspeção de toque") {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            }
+            addButton("Iniciar / atualizar bolha") { startProbe() }
+            addButton("Ocultar bolha") { ProbeAccessibilityService.instance?.hideOverlay() }
         })
     }
 
-    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-            recordTouch(event)
+    override fun onResume() {
+        super.onResume()
+        refreshStatus()
+        if (Settings.canDrawOverlays(this)) {
+            ProbeAccessibilityService.instance?.showOverlay()
         }
-        return true
     }
 
-    override fun onWindowFocusChanged(hasFocus: Boolean) {
-        super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) hideSystemBars()
+    private fun LinearLayout.addButton(label: String, onClick: () -> Unit) {
+        addView(Button(this@MainActivity).apply {
+            text = label
+            setOnClickListener { onClick() }
+        })
     }
 
-    private fun recordTouch(event: MotionEvent) {
-        val (width, height) = realScreenSize()
-        val px = event.rawX.roundToInt()
-        val py = event.rawY.roundToInt()
-        val xFrac = px.toDouble() / width
-        val yFrac = py.toDouble() / height
-        val xText = String.format(Locale.US, "%.6f", xFrac)
-        val yText = String.format(Locale.US, "%.6f", yFrac)
-
-        touchResult.text = "px=$px   py=$py\nw=$width   h=$height\nxFrac=$xText\nyFrac=$yText"
-        Log.i("XY_PROBE", "px=$px py=$py w=$width h=$height xFrac=$xText yFrac=$yText")
-    }
-
-    @Suppress("DEPRECATION")
-    private fun realScreenSize(): Pair<Int, Int> {
-        val metrics = DisplayMetrics()
-        windowManager.defaultDisplay.getRealMetrics(metrics)
-        return metrics.widthPixels to metrics.heightPixels
-    }
-
-    @Suppress("DEPRECATION")
-    private fun hideSystemBars() {
-        window.decorView.systemUiVisibility = (
-            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
-                View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
-                View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
-                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
-                View.SYSTEM_UI_FLAG_FULLSCREEN or
-                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+    private fun requestOverlayPermission() {
+        if (Settings.canDrawOverlays(this)) {
+            refreshStatus()
+            return
+        }
+        startActivity(
+            Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:$packageName")
             )
+        )
+    }
+
+    private fun startProbe() {
+        if (!Settings.canDrawOverlays(this)) {
+            requestOverlayPermission()
+            return
+        }
+        val service = ProbeAccessibilityService.instance
+        if (service == null) {
+            status.text = "Ative XY Touch Probe nas Configuracoes de Acessibilidade e volte para iniciar a bolha."
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            return
+        }
+        service.showOverlay()
+        refreshStatus()
+    }
+
+    private fun refreshStatus() {
+        val overlayAllowed = Settings.canDrawOverlays(this)
+        val inspectorEnabled = ProbeAccessibilityService.isEnabled(this)
+        val apiMessage = if (android.os.Build.VERSION.SDK_INT >= 34) {
+            "Captura de toque pronta para Android 14+."
+        } else {
+            "Captura sobre outros apps requer Android 14 (API 34) ou superior."
+        }
+        status.text = "Overlay: ${if (overlayAllowed) "permitido" else "nao permitido"}\n" +
+            "Inspecao de toque: ${if (inspectorEnabled) "ativada" else "desativada"}\n" +
+            "$apiMessage\n\n" +
+            "A bolha fica no canto superior esquerdo por padrao. Toques fora dela continuam indo para o jogo. Use CONGELAR para ler com calma e COPIAR para copiar xFrac, yFrac."
     }
 }

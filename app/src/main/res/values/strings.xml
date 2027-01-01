@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">XY Touch Probe</string>
+    <string name="probe_accessibility_label">XY Touch Probe - touch inspection</string>
+    <string name="probe_accessibility_description">Inspects touchscreen coordinates for this diagnostic probe only. It does not perform gestures or automate apps.</string>
 </resources>
