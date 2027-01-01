@@ -130,19 +130,29 @@ class AutomationController(
         const val DEFAULT_ARROW_TIMEOUT_SEC = 5
 
         // Frações normalizadas calibráveis para Motorola Edge 50 Pro em paisagem; não são coordenadas do Poco F1.
-        private const val JEWEL_RING_X_FRAC = 0.945f
-        private const val JEWEL_RING_Y_FRAC = 0.885f
-        private const val JEWEL_SELECT_X_FRAC = 0.500f
-        private const val JEWEL_SELECT_Y_FRAC = 0.560f
+        private const val JEWEL_RING_X_FRAC = 0.840f
+        private const val JEWEL_RING_Y_FRAC = 0.895f
+        private const val JEWEL_SELECT_X_FRAC = 0.405f
+        private const val JEWEL_SELECT_Y_FRAC = 0.525f
+        private const val JEWEL_TELEPORT_X_FRAC = 0.855f
+        private const val JEWEL_TELEPORT_Y_FRAC = 0.875f
+        private const val JEWEL_TELEPORT_DETECT_LEFT_FRAC = 0.70f
+        private const val JEWEL_TELEPORT_DETECT_RIGHT_FRAC = 0.98f
+        private const val JEWEL_TELEPORT_DETECT_TOP_FRAC = 0.70f
+        private const val JEWEL_TELEPORT_DETECT_BOTTOM_FRAC = 0.96f
         private val JEWEL_RING_CANDIDATES = arrayOf(
             JEWEL_RING_X_FRAC to JEWEL_RING_Y_FRAC,
-            0.925f to 0.885f,
-            0.955f to 0.915f
+            0.820f to 0.895f,
+            0.860f to 0.895f,
+            0.840f to 0.875f,
+            0.840f to 0.915f
         )
         private val JEWEL_SELECT_CANDIDATES = arrayOf(
             JEWEL_SELECT_X_FRAC to JEWEL_SELECT_Y_FRAC,
-            0.500f to 0.600f,
-            0.470f to 0.560f
+            0.385f to 0.525f,
+            0.425f to 0.525f,
+            0.405f to 0.505f,
+            0.405f to 0.545f
         )
         private const val JEWEL_UI_SIGNATURE_COLUMNS = 8
         private const val JEWEL_UI_SIGNATURE_ROWS = 6
@@ -161,8 +171,8 @@ class AutomationController(
         const val ATTACK_ARROW_Y_FRAC = 0.190f
 
         // Pergaminho de Retorno, separado do botão de revive "Retornar aqui"
-        const val NORMAL_RETURN_X_FRAC = 0.785f
-        const val NORMAL_RETURN_Y_FRAC = 0.675f
+        const val NORMAL_RETURN_X_FRAC = 0.840f
+        const val NORMAL_RETURN_Y_FRAC = 0.670f
 
         // Revive ("Retornar aqui" no canto superior esquerdo)
         const val RETORNAR_AQUI_X_FRAC = 0.133f
@@ -201,10 +211,10 @@ class AutomationController(
         )
         private val NORMAL_RETURN_CANDIDATES = arrayOf(
             NORMAL_RETURN_X_FRAC to NORMAL_RETURN_Y_FRAC,
-            0.765f to 0.675f,
-            0.805f to 0.675f,
-            0.785f to 0.640f,
-            0.785f to 0.710f
+            0.820f to 0.670f,
+            0.860f to 0.670f,
+            0.840f to 0.650f,
+            0.840f to 0.690f
         )
         private val SKILL_FURIA_CANDIDATES = arrayOf(
             SKILL_FURIA_X_FRAC to SKILL_FURIA_Y_FRAC,
@@ -293,6 +303,7 @@ class AutomationController(
 
         private const val WAIT_ARROW_APPEAR_TIMEOUT_MS = 1500L
         private const val ARROW_GONE_DEBOUNCE_READINGS = 2
+        private const val JEWEL_ARROW_GONE_DEBOUNCE_READINGS = 4
         private const val ARROW_FAILS_BEFORE_SWIPE = 3
 
         private const val REVIVE_DETECT_DEBOUNCE_READINGS = 2
@@ -719,10 +730,10 @@ class AutomationController(
             imgH: Int
         ): Pair<Float, Float>? {
             val step = 3
-            val x0 = (0.20f * imgW).toInt()
-            val x1 = (0.82f * imgW).toInt()
-            val y0 = (0.70f * imgH).toInt()
-            val y1 = (0.96f * imgH).toInt()
+            val x0 = (JEWEL_TELEPORT_DETECT_LEFT_FRAC * imgW).toInt()
+            val x1 = (JEWEL_TELEPORT_DETECT_RIGHT_FRAC * imgW).toInt()
+            val y0 = (JEWEL_TELEPORT_DETECT_TOP_FRAC * imgH).toInt()
+            val y1 = (JEWEL_TELEPORT_DETECT_BOTTOM_FRAC * imgH).toInt()
             val columns = ((x1 - x0 + step - 1) / step).coerceAtLeast(1)
             val rows = ((y1 - y0 + step - 1) / step).coerceAtLeast(1)
             val green = BooleanArray(columns * rows)
@@ -798,11 +809,13 @@ class AutomationController(
                 val componentH = bottom - top + 1
                 val aspectRatio = componentW.toFloat() / componentH.coerceAtLeast(1)
                 val boundingArea = componentW * componentH
+                val centerXFrac = (x0 + ((left + right) / 2f) * step) / imgW
+                val centerYFrac = (y0 + ((top + bottom) / 2f) * step) / imgH
                 if (componentW in 20..70 && componentH in 5..24 &&
                     aspectRatio in 1.8f..7.0f &&
                     area >= 120 && area.toFloat() / boundingArea >= 0.35f &&
-                    (x0 + ((left + right) / 2f) * step) / imgW in 0.30f..0.80f &&
-                    (y0 + ((top + bottom) / 2f) * step) / imgH in 0.70f..0.96f &&
+                    centerXFrac in JEWEL_TELEPORT_DETECT_LEFT_FRAC..JEWEL_TELEPORT_DETECT_RIGHT_FRAC &&
+                    centerYFrac in JEWEL_TELEPORT_DETECT_TOP_FRAC..JEWEL_TELEPORT_DETECT_BOTTOM_FRAC &&
                     area > bestArea
                 ) {
                     bestArea = area
@@ -1384,7 +1397,7 @@ class AutomationController(
         // Se não estivermos aguardando tela de carregamento pós-revive e o frame estiver preto, apenas aguarda
         if (roi.isBlackFrame && reviveStep != ReviveStep.WAIT_RESPAWN_LOAD &&
             postMoveBuffStep != PostMoveBuffStep.WAIT_MOVE_SETTLE &&
-            jewelTeleportStep != JewelTeleportStep.WAIT_RESUME
+            jewelTeleportStep == JewelTeleportStep.NONE
         ) {
             abortJewelTeleport("BLACK_FRAME")
             abortPostMoveBuffSeq("BLACK_FRAME")
@@ -1817,16 +1830,21 @@ class AutomationController(
                 } else {
                     arrowGoneStreak += 1
                     val streak = arrowGoneStreak
-                    if (streak < ARROW_GONE_DEBOUNCE_READINGS) {
+                    val goneDebounceReadings = if (jewelModeEnabled) {
+                        JEWEL_ARROW_GONE_DEBOUNCE_READINGS
+                    } else {
+                        ARROW_GONE_DEBOUNCE_READINGS
+                    }
+                    if (streak < goneDebounceReadings) {
                         logTargetMode(
                             state = TargetAttackState.WAIT_ARROW_GONE,
                             roi = roi,
-                            extra = "goneStreak=$streak/$ARROW_GONE_DEBOUNCE_READINGS"
+                            extra = "goneStreak=$streak/$goneDebounceReadings"
                         )
                         AutoDecision(
                             mode = currentMode,
                             action = "SKIP",
-                            reason = "WAIT_ARROW_GONE_${streak}_OF_$ARROW_GONE_DEBOUNCE_READINGS",
+                            reason = "WAIT_ARROW_GONE_${streak}_OF_$goneDebounceReadings",
                             crosshairState = CrosshairState.HIDDEN,
                             targetX = attackArrowPreviewX,
                             targetY = attackArrowPreviewY,
@@ -1839,7 +1857,7 @@ class AutomationController(
                         logTargetMode(
                             state = TargetAttackState.WAIT_ARROW_GONE,
                             roi = roi,
-                            extra = "goneStreak=$streak/$ARROW_GONE_DEBOUNCE_READINGS transition=CLICK_TARGET_BTN"
+                            extra = "goneStreak=$streak/$goneDebounceReadings transition=CLICK_TARGET_BTN"
                         )
                         waitArrowGoneStartedAtMs = 0L
                         arrowGoneStreak = 0
@@ -1999,7 +2017,10 @@ class AutomationController(
                         screenW,
                         screenH,
                         overlayBoundsOnScreen,
-                        arrayOf(roi.teleportButtonXFrac to roi.teleportButtonYFrac)
+                        arrayOf(
+                            JEWEL_TELEPORT_X_FRAC to JEWEL_TELEPORT_Y_FRAC,
+                            roi.teleportButtonXFrac to roi.teleportButtonYFrac
+                        )
                     )
                     if (target == null) {
                         abortJewelTeleport("HUD_OVER_TELEPORT_BUTTON")
