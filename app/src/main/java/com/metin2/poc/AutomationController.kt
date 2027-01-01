@@ -71,6 +71,9 @@ enum class PostMoveBuffStep {
     NORMAL_RETURN_SCROLL_PREPARING,
     WAIT_TAP_CALLBACK,
     WAIT_MOVE_SETTLE,
+    CHECK_NORMAL_RETURN_MAP,
+    CLOSE_FULL_MAP,
+    WAIT_FULL_MAP_CLOSE,
     UNMOUNT,
     LAMINA,
     WAIT_AFTER_LAMINA,
@@ -101,7 +104,9 @@ data class GreenArrowRoiResult(
     val jewelUiSignature: IntArray = intArrayOf(),
     val teleportButtonEnabled: Boolean = false,
     val teleportButtonXFrac: Float = -1f,
-    val teleportButtonYFrac: Float = -1f
+    val teleportButtonYFrac: Float = -1f,
+    val fullMapVisible: Boolean = false,
+    val frameReadAtMs: Long = 0L
 )
 
 data class AutoDecision(
@@ -133,16 +138,16 @@ class AutomationController(
         const val DEFAULT_ARROW_TIMEOUT_SEC = 5
 
         // Frações normalizadas calibráveis para Motorola Edge 50 Pro em paisagem; não são coordenadas do Poco F1.
-        private const val JEWEL_RING_X_FRAC = 0.840f
-        private const val JEWEL_RING_Y_FRAC = 0.895f
+        private const val JEWEL_RING_X_FRAC = 0.805f
+        private const val JEWEL_RING_Y_FRAC = 0.805f
         private const val JEWEL_SELECT_X_FRAC = 0.405f
         private const val JEWEL_SELECT_Y_FRAC = 0.525f
         private val JEWEL_RING_CANDIDATES = arrayOf(
             JEWEL_RING_X_FRAC to JEWEL_RING_Y_FRAC,
-            0.820f to 0.895f,
-            0.860f to 0.895f,
-            0.840f to 0.875f,
-            0.840f to 0.915f
+            0.785f to 0.805f,
+            0.825f to 0.805f,
+            0.805f to 0.785f,
+            0.805f to 0.825f
         )
         private val JEWEL_SELECT_CANDIDATES = arrayOf(
             JEWEL_SELECT_X_FRAC to JEWEL_SELECT_Y_FRAC,
@@ -159,6 +164,10 @@ class AutomationController(
         private const val JEWEL_PORTAL_TIMEOUT_MS = 2_500L
         private const val JEWEL_TELEPORT_TIMEOUT_MS = 4_000L
         private const val JEWEL_RESUME_WAIT_MS = 5_000L
+        private const val FULL_MAP_CLOSE_X_FRAC = 0.978f
+        private const val FULL_MAP_CLOSE_Y_FRAC = 0.068f
+        private const val FULL_MAP_CLOSE_SETTLE_MS = 500L
+        private const val FULL_MAP_DEBOUNCE_READINGS = 2
 
         // ==================== COORDENADAS NORMALIZADAS (PAISAGEM) ====================
         // Ciclo normal: Botão "Alvo" e seta verde de ataque na barra superior do alvo
@@ -212,6 +221,13 @@ class AutomationController(
             0.860f to 0.670f,
             0.840f to 0.650f,
             0.840f to 0.690f
+        )
+        private val FULL_MAP_CLOSE_CANDIDATES = arrayOf(
+            FULL_MAP_CLOSE_X_FRAC to FULL_MAP_CLOSE_Y_FRAC,
+            0.974f to 0.068f,
+            0.982f to 0.068f,
+            0.978f to 0.062f,
+            0.978f to 0.074f
         )
         private val SKILL_FURIA_CANDIDATES = arrayOf(
             SKILL_FURIA_X_FRAC to SKILL_FURIA_Y_FRAC,
@@ -360,7 +376,8 @@ class AutomationController(
                     greenRatio = 0f,
                     minRequiredPx = GREEN_MIN_PIXELS,
                     isBlackFrame = true,
-                    checkMs = 0L
+                    checkMs = 0L,
+                    frameReadAtMs = t0
                 )
             }
 
@@ -450,10 +467,19 @@ class AutomationController(
                     greenRatio = greenRatio,
                     minRequiredPx = minRequiredPx,
                     isBlackFrame = isBlackFrame,
-                    checkMs = checkMs
+                    checkMs = checkMs,
+                    frameReadAtMs = t0
                 )
             }
 
+            val fullMapVisible = detectFullMapCloseX(
+                buf = buf,
+                bufLimit = bufLimit,
+                rowStride = rowStride,
+                pixelStride = pixelStride,
+                imgW = imgW,
+                imgH = imgH
+            )
             val jewelUiSignature = if (includeJewelSignals) {
                 sampleJewelUiSignature(buf, bufLimit, rowStride, pixelStride, imgW, imgH)
             } else {
@@ -660,8 +686,65 @@ class AutomationController(
                 jewelUiSignature = jewelUiSignature,
                 teleportButtonEnabled = teleportButton != null,
                 teleportButtonXFrac = teleportButton?.first ?: -1f,
-                teleportButtonYFrac = teleportButton?.second ?: -1f
+                teleportButtonYFrac = teleportButton?.second ?: -1f,
+                fullMapVisible = fullMapVisible,
+                frameReadAtMs = t0
             )
+        }
+
+        private fun detectFullMapCloseX(
+            buf: java.nio.ByteBuffer,
+            bufLimit: Int,
+            rowStride: Int,
+            pixelStride: Int,
+            imgW: Int,
+            imgH: Int
+        ): Boolean {
+            val centerX = (FULL_MAP_CLOSE_X_FRAC * imgW).toInt()
+            val centerY = (FULL_MAP_CLOSE_Y_FRAC * imgH).toInt()
+            val radius = max(2, (min(imgW, imgH) * 0.018f).toInt())
+            var diagOneTotal = 0
+            var diagTwoTotal = 0
+            var axisTotal = 0
+            var diagSamples = 0
+            var axisSamples = 0
+
+            fun lumaAt(x: Int, y: Int): Int? {
+                if (x !in 0 until imgW || y !in 0 until imgH) return null
+                val offset = y * rowStride + x * pixelStride
+                if (offset < 0 || offset + 2 >= bufLimit) return null
+                val r = buf.get(offset).toInt() and 0xFF
+                val g = buf.get(offset + 1).toInt() and 0xFF
+                val b = buf.get(offset + 2).toInt() and 0xFF
+                return (r * 77 + g * 150 + b * 29) shr 8
+            }
+
+            for (index in -4..4) {
+                val offset = index * radius / 4
+                val diagOne = lumaAt(centerX + offset, centerY + offset)
+                val diagTwo = lumaAt(centerX + offset, centerY - offset)
+                if (diagOne != null && diagTwo != null) {
+                    diagOneTotal += diagOne
+                    diagTwoTotal += diagTwo
+                    diagSamples++
+                }
+                if (index != 0) {
+                    val horizontal = lumaAt(centerX + offset, centerY)
+                    val vertical = lumaAt(centerX, centerY + offset)
+                    if (horizontal != null && vertical != null) {
+                        axisTotal += horizontal + vertical
+                        axisSamples += 2
+                    }
+                }
+            }
+
+            if (diagSamples < 7 || axisSamples < 8) return false
+            val diagOneMean = diagOneTotal / diagSamples
+            val diagTwoMean = diagTwoTotal / diagSamples
+            val axisMean = axisTotal / axisSamples
+            return abs(diagOneMean - axisMean) >= 24 &&
+                abs(diagTwoMean - axisMean) >= 24 &&
+                abs(diagOneMean - diagTwoMean) <= 48
         }
 
         private fun sampleJewelUiSignature(
@@ -945,6 +1028,9 @@ class AutomationController(
     private var postMoveNextStep: PostMoveBuffStep = PostMoveBuffStep.NONE
     private var postMoveStepDeadlineMs: Long = 0L
     private var postMoveTapInFlight: Boolean = false
+    private var fullMapVisibleReadings: Int = 0
+    private var fullMapAbsentReadings: Int = 0
+    private var lastFullMapFrameReadAtMs: Long = 0L
     @Volatile
     private var jewelTeleportStep: JewelTeleportStep = JewelTeleportStep.NONE
     private var jewelStepDeadlineMs: Long = 0L
@@ -1085,6 +1171,34 @@ class AutomationController(
         postMoveNextStep = PostMoveBuffStep.NONE
         postMoveStepDeadlineMs = 0L
         postMoveTapInFlight = false
+        resetFullMapReadings()
+    }
+
+    private fun resetFullMapReadings() {
+        fullMapVisibleReadings = 0
+        fullMapAbsentReadings = 0
+        lastFullMapFrameReadAtMs = 0L
+    }
+
+    private fun observeFullMapVisibility(roi: GreenArrowRoiResult): Boolean? {
+        if (roi.isBlackFrame || roi.frameReadAtMs <= 0L ||
+            roi.frameReadAtMs == lastFullMapFrameReadAtMs
+        ) {
+            return null
+        }
+        lastFullMapFrameReadAtMs = roi.frameReadAtMs
+        if (roi.fullMapVisible) {
+            fullMapVisibleReadings++
+            fullMapAbsentReadings = 0
+        } else {
+            fullMapAbsentReadings++
+            fullMapVisibleReadings = 0
+        }
+        return when {
+            fullMapVisibleReadings >= FULL_MAP_DEBOUNCE_READINGS -> true
+            fullMapAbsentReadings >= FULL_MAP_DEBOUNCE_READINGS -> false
+            else -> null
+        }
     }
 
     private fun abortPostMoveBuffSeq(reason: String) {
@@ -1391,6 +1505,9 @@ class AutomationController(
         // Se não estivermos aguardando tela de carregamento pós-revive e o frame estiver preto, apenas aguarda
         if (roi.isBlackFrame && reviveStep != ReviveStep.WAIT_RESPAWN_LOAD &&
             postMoveBuffStep != PostMoveBuffStep.WAIT_MOVE_SETTLE &&
+            postMoveBuffStep != PostMoveBuffStep.CHECK_NORMAL_RETURN_MAP &&
+            postMoveBuffStep != PostMoveBuffStep.CLOSE_FULL_MAP &&
+            postMoveBuffStep != PostMoveBuffStep.WAIT_FULL_MAP_CLOSE &&
             jewelTeleportStep != JewelTeleportStep.WAIT_RESUME
         ) {
             abortJewelTeleport("BLACK_FRAME")
@@ -2241,13 +2358,92 @@ class AutomationController(
                         skip("POST_MOVE_WAIT_RETURN_${(postMoveStepDeadlineMs - now).coerceAtLeast(0L)}MS")
                     }
                 } else {
-                    postMoveBuffStep = if (
-                        postMoveBuffOrigin == "JEWEL_TP" ||
-                        postMoveBuffOrigin == "NORMAL_RETURN"
-                    ) PostMoveBuffStep.MOUNT else PostMoveBuffStep.UNMOUNT
+                    postMoveBuffStep = when (postMoveBuffOrigin) {
+                        "NORMAL_RETURN" -> {
+                            resetFullMapReadings()
+                            PostMoveBuffStep.CHECK_NORMAL_RETURN_MAP
+                        }
+                        "JEWEL_TP" -> PostMoveBuffStep.MOUNT
+                        else -> PostMoveBuffStep.UNMOUNT
+                    }
                     runPostMoveMountBuffSeq(
                         currentMode, a11y, roi, now, screenW, screenH, overlayBoundsOnScreen
                     )
+                }
+            }
+
+            PostMoveBuffStep.CHECK_NORMAL_RETURN_MAP -> {
+                if (postMoveBuffOrigin != "NORMAL_RETURN") {
+                    postMoveBuffStep = PostMoveBuffStep.MOUNT
+                    runPostMoveMountBuffSeq(
+                        currentMode, a11y, roi, now, screenW, screenH, overlayBoundsOnScreen
+                    )
+                } else {
+                    when (observeFullMapVisibility(roi)) {
+                        true -> {
+                            fullMapVisibleReadings = 0
+                            fullMapAbsentReadings = 0
+                            postMoveBuffStep = PostMoveBuffStep.CLOSE_FULL_MAP
+                            Log.i(TAG, "[AUTO] NORMAL_RETURN_MAP visible=true action=CLOSE")
+                            runPostMoveMountBuffSeq(
+                                currentMode, a11y, roi, now, screenW, screenH, overlayBoundsOnScreen
+                            )
+                        }
+                        false -> {
+                            postMoveBuffStep = PostMoveBuffStep.MOUNT
+                            Log.i(TAG, "[AUTO] NORMAL_RETURN_MAP visible=false action=SKIP_CLOSE")
+                            runPostMoveMountBuffSeq(
+                                currentMode, a11y, roi, now, screenW, screenH, overlayBoundsOnScreen
+                            )
+                        }
+                        null -> skip("POST_MOVE_CHECK_FULL_MAP")
+                    }
+                }
+            }
+
+            PostMoveBuffStep.CLOSE_FULL_MAP -> {
+                if (postMoveBuffOrigin != "NORMAL_RETURN") {
+                    postMoveBuffStep = PostMoveBuffStep.MOUNT
+                    runPostMoveMountBuffSeq(
+                        currentMode, a11y, roi, now, screenW, screenH, overlayBoundsOnScreen
+                    )
+                } else if (roi.isBlackFrame) {
+                    skip("POST_MOVE_WAIT_FULL_MAP_FRAME")
+                } else {
+                    dispatchPostMoveTap(
+                        currentMode = currentMode,
+                        a11y = a11y,
+                        label = "CLOSE_FULL_MAP",
+                        candidates = FULL_MAP_CLOSE_CANDIDATES,
+                        fallbackPreview = FULL_MAP_CLOSE_X_FRAC to FULL_MAP_CLOSE_Y_FRAC,
+                        nextStep = PostMoveBuffStep.WAIT_FULL_MAP_CLOSE,
+                        waitAfterMs = FULL_MAP_CLOSE_SETTLE_MS,
+                        screenW = screenW,
+                        screenH = screenH,
+                        overlayBoundsOnScreen = overlayBoundsOnScreen
+                    )
+                }
+            }
+
+            PostMoveBuffStep.WAIT_FULL_MAP_CLOSE -> {
+                if (postMoveBuffOrigin != "NORMAL_RETURN") {
+                    postMoveBuffStep = PostMoveBuffStep.MOUNT
+                    runPostMoveMountBuffSeq(
+                        currentMode, a11y, roi, now, screenW, screenH, overlayBoundsOnScreen
+                    )
+                } else {
+                    val mapVisibility = observeFullMapVisibility(roi)
+                    if (mapVisibility == false && now >= postMoveStepDeadlineMs) {
+                        postMoveBuffStep = PostMoveBuffStep.MOUNT
+                        Log.i(TAG, "[AUTO] NORMAL_RETURN_MAP visible=false action=RESUME_BUFF")
+                        runPostMoveMountBuffSeq(
+                            currentMode, a11y, roi, now, screenW, screenH, overlayBoundsOnScreen
+                        )
+                    } else if (mapVisibility == false) {
+                        skip("POST_MOVE_WAIT_FULL_MAP_SETTLE")
+                    } else {
+                        skip("POST_MOVE_WAIT_FULL_MAP_CLOSE")
+                    }
                 }
             }
 
