@@ -342,6 +342,7 @@ class AutomationController(
         private const val WAIT_ARROW_APPEAR_TIMEOUT_MS = 1500L
         private const val ARROW_GONE_DEBOUNCE_READINGS = 2
         private const val ARROW_FAILS_BEFORE_SWIPE = 3
+private const val MAX_CAMERA_SWIPES_WITHOUT_ARROW = 2
 
         private const val REVIVE_DETECT_DEBOUNCE_READINGS = 2
         private const val REVIVE_PRE_TAP_WAIT_MS = 5_000L
@@ -1069,6 +1070,7 @@ class AutomationController(
     private var noTargetAttempts: Int = 0
     private var noTargetStartedAtMs: Long = 0L
     private var noTargetCameraSwipeAttempted: Boolean = false
+    private var cameraSwipesWithoutArrow: Int = 0
     private var nextCameraSwipeLeft: Boolean = true
 
     @Volatile
@@ -1189,9 +1191,11 @@ class AutomationController(
     fun setJewelModeEnabled(enabled: Boolean): Boolean {
         if (jewelModeEnabled == enabled) return jewelModeEnabled
         jewelModeEnabled = enabled
+        // Limpeza explícita ao alternar de modo (entrada no JOIA ou retorno ao NORMAL).
+        clearJewelTeleportAbortContainment(if (enabled) "JEWEL_MODE_ENABLED" else "JEWEL_MODE_DISABLED")
         if (!enabled) {
-            clearJewelTeleportAbortContainment("JEWEL_MODE_DISABLED")
             abortJewelTeleport("JEWEL_MODE_DISABLED")
+            clearJewelTeleportAbortContainment("NORMAL_MODE_ENTERED")
             if (arrowTimeoutSec > MAX_ARROW_TIMEOUT_SEC) {
                 setArrowTimeoutSec(MAX_ARROW_TIMEOUT_SEC, "JEWEL_MODE_DISABLED")
             }
@@ -1233,6 +1237,7 @@ class AutomationController(
         arrowClickGraceUntilMs = 0L
         arrowGoneStreak = 0
         arrowAppearFailures = 0
+        cameraSwipesWithoutArrow = 0
         roamStickReentryAllowedAtMs = 0L
         resetNoTargetTracking()
     }
@@ -1788,7 +1793,10 @@ class AutomationController(
         }
 
         if (jewelTeleportAbortContainmentActive) {
-            return evaluateJewelTeleportAbortContainment(currentMode, roi)
+            if (jewelModeEnabled) {
+                return evaluateJewelTeleportAbortContainment(currentMode, roi)
+            }
+            clearJewelTeleportAbortContainment("NORMAL_MODE_GATE")
         }
 
         // ==================== PRIORIDADE 2: COMBATE EM AGLOMERADO (HOLD NA ESPADA) ====================
@@ -1927,6 +1935,7 @@ class AutomationController(
             TargetAttackState.WAIT_ARROW_APPEAR -> {
                 if (roi.greenArrowVisible) {
                     arrowAppearFailures = 0
+                    cameraSwipesWithoutArrow = 0
                     resetNoTargetTracking()
                     logTargetMode(
                         state = TargetAttackState.WAIT_ARROW_APPEAR,
@@ -1981,6 +1990,8 @@ class AutomationController(
                     val roamThresholdReached =
                         noTargetAttempts >= ROAM_STICK_AFTER_ATTEMPTS || noTargetElapsedMs >= ROAM_STICK_AFTER_MS
                     if (noTargetCameraSwipeAttempted && roamThresholdReached) {
+                        // Roam muda a posição do personagem: libera novos giros de câmera depois.
+                        cameraSwipesWithoutArrow = 0
                         val safeOverlay = buildSafeOverlayRect(overlayBoundsOnScreen)
                         tryDispatchRoamStick(
                             currentMode = currentMode,
@@ -1994,10 +2005,22 @@ class AutomationController(
                         )?.let { return it }
                     }
 
-                    if (failCount >= ARROW_FAILS_BEFORE_SWIPE) {
+                    if (failCount >= ARROW_FAILS_BEFORE_SWIPE &&
+                        cameraSwipesWithoutArrow >= MAX_CAMERA_SWIPES_WITHOUT_ARROW
+                    ) {
+                        // Cap atingido: não gira de novo; volta a CLICK_TARGET_BTN para revalidar a seta.
+                        arrowAppearFailures = 0
+                        noTargetCameraSwipeAttempted = true
+                        Log.w(
+                            TAG,
+                            "[AUTO] CAMERA_SWIPE_CAPPED swipes=$cameraSwipesWithoutArrow/" +
+                                "$MAX_CAMERA_SWIPES_WITHOUT_ARROW next=REVALIDATE_ARROW"
+                        )
+                    } else if (failCount >= ARROW_FAILS_BEFORE_SWIPE) {
                         arrowAppearFailures = 0
                         val safeOverlay = buildSafeOverlayRect(overlayBoundsOnScreen)
                         noTargetCameraSwipeAttempted = true
+                        cameraSwipesWithoutArrow += 1
                         tryDispatchCameraSwipe(
                             currentMode = currentMode,
                             a11y = a11y,
