@@ -1119,6 +1119,11 @@ class AutomationController(
     private var jewelTapInFlight: Boolean = false
     private var jewelTeleportActiveTapX: Float = 0f
     private var jewelTeleportActiveTapY: Float = 0f
+    private var jewelTeleportAbortContainmentActive: Boolean = false
+    private var jewelTeleportAbortSignature: IntArray = intArrayOf()
+    private var jewelTeleportAbortCandidateSignature: IntArray = intArrayOf()
+    private var jewelTeleportAbortConfirmStreak: Int = 0
+    private var jewelTeleportAbortLastFrameReadAtMs: Long = 0L
 
     init {
         Log.i(TAG, "[AUTO] MODE=NORMAL")
@@ -1185,6 +1190,7 @@ class AutomationController(
         if (jewelModeEnabled == enabled) return jewelModeEnabled
         jewelModeEnabled = enabled
         if (!enabled) {
+            clearJewelTeleportAbortContainment("JEWEL_MODE_DISABLED")
             abortJewelTeleport("JEWEL_MODE_DISABLED")
             if (arrowTimeoutSec > MAX_ARROW_TIMEOUT_SEC) {
                 setArrowTimeoutSec(MAX_ARROW_TIMEOUT_SEC, "JEWEL_MODE_DISABLED")
@@ -1198,6 +1204,7 @@ class AutomationController(
         val prevMode = mode
         mode = newMode
         if (newMode != AutoMode.LIVE_SINGLE_TAP || reason == "VOLUME_DOWN_EMERGENCY") {
+            clearJewelTeleportAbortContainment(reason)
             abortJewelTeleport(reason)
             abortPostMoveBuffSeq(reason)
         }
@@ -1341,8 +1348,51 @@ class AutomationController(
     }
 
     private fun abortJewelTeleportNotClicked(reason: String) {
+        beginJewelTeleportAbortContainment(reason)
         Log.w(TAG, "[AUTO] JEWEL_TP_ABORT_TELEPORT_NOT_CLICKED reason=$reason")
         abortJewelTeleport("TELEPORT_NOT_CLICKED_$reason")
+    }
+
+    private fun beginJewelTeleportAbortContainment(reason: String) {
+        if (jewelTeleportStep !in setOf(
+                JewelTeleportStep.WAIT_PORTAL_SCREEN,
+                JewelTeleportStep.WAIT_JEWEL_TAP,
+                JewelTeleportStep.WAIT_TELEPORT_BUTTON,
+                JewelTeleportStep.WAIT_TELEPORT_TAP,
+                JewelTeleportStep.WAIT_TELEPORT_CONFIRM,
+                JewelTeleportStep.WAIT_RESUME
+            )
+        ) {
+            return
+        }
+        val signatureSize = JEWEL_UI_SIGNATURE_COLUMNS * JEWEL_UI_SIGNATURE_ROWS
+        val signature = when {
+            jewelTeleportPortalSignature.size == signatureSize -> jewelTeleportPortalSignature
+            jewelUiCandidateSignature.size == signatureSize -> jewelUiCandidateSignature
+            jewelUiBaseline.size == signatureSize -> jewelUiBaseline
+            else -> intArrayOf()
+        }
+        jewelTeleportAbortContainmentActive = true
+        jewelTeleportAbortSignature = signature.copyOf()
+        jewelTeleportAbortCandidateSignature = intArrayOf()
+        jewelTeleportAbortConfirmStreak = 0
+        jewelTeleportAbortLastFrameReadAtMs = jewelLastFrameReadAtMs
+        Log.w(
+            TAG,
+            "[AUTO] JEWEL_TP_ABORT_CONTAINMENT active=true reason=$reason " +
+                "signatureValid=${signature.size == signatureSize}"
+        )
+    }
+
+    private fun clearJewelTeleportAbortContainment(reason: String) {
+        if (jewelTeleportAbortContainmentActive) {
+            Log.i(TAG, "[AUTO] JEWEL_TP_ABORT_CONTAINMENT active=false reason=$reason")
+        }
+        jewelTeleportAbortContainmentActive = false
+        jewelTeleportAbortSignature = intArrayOf()
+        jewelTeleportAbortCandidateSignature = intArrayOf()
+        jewelTeleportAbortConfirmStreak = 0
+        jewelTeleportAbortLastFrameReadAtMs = 0L
     }
 
     private fun interruptRoamStickImmediate(reason: String) {
@@ -1590,7 +1640,17 @@ class AutomationController(
         }
 
         val now = SystemClock.elapsedRealtime()
-        checkWatchdogs(now, a11y)
+        if (checkWatchdogs(now, a11y)) {
+            return AutoDecision(
+                mode = currentMode,
+                action = "SKIP",
+                reason = "JEWEL_ABORT_WATCHDOG",
+                crosshairState = CrosshairState.HIDDEN,
+                tapCount = tapCount,
+                lastTapSummary = lastTapSummary,
+                a11yActive = true
+            )
+        }
 
         if (postMoveBuffStep != PostMoveBuffStep.NONE && roi.retornarAquiVisible) {
             abortPostMoveBuffSeq("REVIVE_SEQ")
@@ -1605,6 +1665,8 @@ class AutomationController(
             postMoveBuffStep != PostMoveBuffStep.CHECK_NORMAL_RETURN_MAP &&
             postMoveBuffStep != PostMoveBuffStep.CLOSE_FULL_MAP &&
             postMoveBuffStep != PostMoveBuffStep.WAIT_FULL_MAP_CLOSE &&
+            jewelTeleportStep != JewelTeleportStep.WAIT_JEWEL_TAP &&
+            jewelTeleportStep != JewelTeleportStep.WAIT_TELEPORT_BUTTON &&
             jewelTeleportStep != JewelTeleportStep.WAIT_TELEPORT_TAP &&
             jewelTeleportStep != JewelTeleportStep.WAIT_TELEPORT_CONFIRM &&
             jewelTeleportStep != JewelTeleportStep.WAIT_RESUME
@@ -1723,6 +1785,10 @@ class AutomationController(
                 screenH = screenH,
                 overlayBoundsOnScreen = overlayBoundsOnScreen
             )
+        }
+
+        if (jewelTeleportAbortContainmentActive) {
+            return evaluateJewelTeleportAbortContainment(currentMode, roi)
         }
 
         // ==================== PRIORIDADE 2: COMBATE EM AGLOMERADO (HOLD NA ESPADA) ====================
@@ -2137,9 +2203,6 @@ class AutomationController(
             abortJewelTeleport("MODE_CHANGED")
             return decision("JEWEL_ABORT_MODE_CHANGED")
         }
-        val isNewJewelFrame = roi.frameReadAtMs > 0L &&
-            roi.frameReadAtMs != jewelLastFrameReadAtMs
-        if (isNewJewelFrame) jewelLastFrameReadAtMs = roi.frameReadAtMs
         if (jewelTeleportStep == JewelTeleportStep.WAIT_TELEPORT_TAP &&
             jewelTapInFlight && now >= jewelStepDeadlineMs
         ) {
@@ -2206,6 +2269,17 @@ class AutomationController(
             return decision("JEWEL_ABORT_$reason")
         }
 
+        if (roi.isBlackFrame &&
+            (jewelTeleportStep == JewelTeleportStep.WAIT_JEWEL_TAP ||
+                jewelTeleportStep == JewelTeleportStep.WAIT_TELEPORT_BUTTON)
+        ) {
+            return decision("JEWEL_WAIT_BLACK_FRAME_${jewelTeleportStep.name}")
+        }
+
+        val isNewJewelFrame = roi.frameReadAtMs > 0L &&
+            roi.frameReadAtMs != jewelLastFrameReadAtMs
+        if (isNewJewelFrame) jewelLastFrameReadAtMs = roi.frameReadAtMs
+
         return when (jewelTeleportStep) {
             JewelTeleportStep.PREPARING -> {
                 interruptRoamStickImmediate("MODO_JOIA_TELEPORT")
@@ -2237,7 +2311,11 @@ class AutomationController(
                 if (jewelTapInFlight) {
                     decision("JEWEL_WAIT_GESTURE")
                 } else {
-                    abortJewelTeleport("TAP_CALLBACK_MISSING")
+                    if (jewelTeleportStep == JewelTeleportStep.WAIT_JEWEL_TAP) {
+                        abortJewelTeleportNotClicked("JEWEL_SELECT_CALLBACK_MISSING")
+                    } else {
+                        abortJewelTeleport("TAP_CALLBACK_MISSING")
+                    }
                     decision("JEWEL_ABORT_TAP_CALLBACK_MISSING")
                 }
             }
@@ -2486,6 +2564,92 @@ class AutomationController(
         }
     }
 
+    private fun evaluateJewelTeleportAbortContainment(
+        currentMode: AutoMode,
+        roi: GreenArrowRoiResult
+    ): AutoDecision {
+        fun decision(reason: String): AutoDecision {
+            return AutoDecision(
+                mode = currentMode,
+                action = "SKIP",
+                reason = reason,
+                crosshairState = CrosshairState.HIDDEN,
+                tapCount = tapCount,
+                lastTapSummary = lastTapSummary,
+                a11yActive = PocAccessibilityService.isActive()
+            )
+        }
+
+        if (roi.isBlackFrame || roi.frameReadAtMs <= 0L ||
+            roi.frameReadAtMs == jewelTeleportAbortLastFrameReadAtMs
+        ) {
+            return decision("JEWEL_ABORT_CONTAINMENT_WAIT_FRAME")
+        }
+        jewelTeleportAbortLastFrameReadAtMs = roi.frameReadAtMs
+
+        val signatureSize = JEWEL_UI_SIGNATURE_COLUMNS * JEWEL_UI_SIGNATURE_ROWS
+        if (jewelTeleportAbortSignature.size != signatureSize ||
+            roi.jewelUiSignature.size != signatureSize
+        ) {
+            Log.i(TAG, "[AUTO] JEWEL_TP_ABORT_HOLD reason=INVALID_SIGNATURE")
+            return decision("JEWEL_ABORT_CONTAINMENT_WAIT_SIGNATURE")
+        }
+
+        val changedFromPortal = countJewelUiChangedCells(
+            jewelTeleportAbortSignature,
+            roi.jewelUiSignature
+        )
+        val buttonPresent = isTeleportButtonPresent(roi)
+        val stableDelta = if (jewelTeleportAbortCandidateSignature.size == signatureSize) {
+            countJewelUiChangedCells(
+                jewelTeleportAbortCandidateSignature,
+                roi.jewelUiSignature
+            )
+        } else {
+            -1
+        }
+        val exitedPortal = changedFromPortal >= JEWEL_TELEPORT_CLOSE_MIN_CHANGED_CELLS &&
+            !buttonPresent
+        val stableAgainstPrevious =
+            stableDelta in 0..JEWEL_TELEPORT_CLOSE_MAX_STABLE_CHANGED_CELLS
+
+        val reason = when {
+            buttonPresent -> "TELEPORT_BUTTON_PRESENT"
+            !exitedPortal -> "PORTAL_SIGNATURE_UNCHANGED"
+            jewelTeleportAbortCandidateSignature.size != signatureSize -> {
+                jewelTeleportAbortConfirmStreak = 1
+                jewelTeleportAbortCandidateSignature = roi.jewelUiSignature.copyOf()
+                "EXIT_CANDIDATE_STARTED"
+            }
+            stableAgainstPrevious -> {
+                jewelTeleportAbortConfirmStreak++
+                jewelTeleportAbortCandidateSignature = roi.jewelUiSignature.copyOf()
+                "EXIT_STATE_STABLE"
+            }
+            else -> {
+                jewelTeleportAbortConfirmStreak = 1
+                jewelTeleportAbortCandidateSignature = roi.jewelUiSignature.copyOf()
+                "EXIT_STATE_CHANGED_RESET"
+            }
+        }
+        if (!exitedPortal || buttonPresent) {
+            jewelTeleportAbortConfirmStreak = 0
+            jewelTeleportAbortCandidateSignature = intArrayOf()
+        }
+        Log.i(
+            TAG,
+            "[AUTO] JEWEL_TP_ABORT_HOLD reason=$reason changedCells=$changedFromPortal " +
+                "stableDelta=$stableDelta buttonPresent=$buttonPresent " +
+                "streak=$jewelTeleportAbortConfirmStreak"
+        )
+
+        if (jewelTeleportAbortConfirmStreak >= JEWEL_TELEPORT_CLOSE_CONFIRM_READINGS) {
+            clearJewelTeleportAbortContainment("PORTAL_EXIT_CONFIRMED")
+            return decision("JEWEL_ABORT_CONTAINMENT_EXIT_CONFIRMED")
+        }
+        return decision("JEWEL_ABORT_CONTAINMENT_WAIT_PORTAL_EXIT")
+    }
+
     private fun dispatchNextJewelTeleportTap(
         currentMode: AutoMode,
         a11y: PocAccessibilityService,
@@ -2583,6 +2747,8 @@ class AutomationController(
                 scheduleNextJewelTeleportTapRetry("HUD_OVER_BUTTON")
             if (step == JewelTeleportStep.WAIT_TELEPORT_TAP && !retryScheduled) {
                 abortJewelTeleportNotClicked("HUD_OVER_BUTTON")
+            } else if (step == JewelTeleportStep.WAIT_JEWEL_TAP) {
+                abortJewelTeleportNotClicked("HUD_OVER_${label}")
             } else if (step != JewelTeleportStep.WAIT_TELEPORT_TAP) {
                 abortJewelTeleport("HUD_OVER_${label}")
             }
@@ -2640,7 +2806,11 @@ class AutomationController(
             if (step == JewelTeleportStep.WAIT_TELEPORT_TAP && !retryScheduled) {
                 abortJewelTeleportNotClicked("DISPATCH_REJECTED")
             } else if (step != JewelTeleportStep.WAIT_TELEPORT_TAP) {
-                abortJewelTeleport("${label}_DISPATCH_REJECTED")
+                if (step == JewelTeleportStep.WAIT_JEWEL_TAP) {
+                    abortJewelTeleportNotClicked("${label}_DISPATCH_REJECTED")
+                } else {
+                    abortJewelTeleport("${label}_DISPATCH_REJECTED")
+                }
             }
             return AutoDecision(
                 mode = mode,
@@ -2708,6 +2878,10 @@ class AutomationController(
                 jewelModeEnabled &&
                 scheduleNextJewelTeleportTapRetry(reason)
             if (dispatchedStep == JewelTeleportStep.WAIT_TELEPORT_TAP && !completed && !retryScheduled) {
+                abortJewelTeleportNotClicked(reason)
+            } else if (dispatchedStep == JewelTeleportStep.WAIT_JEWEL_TAP && !completed &&
+                mode == AutoMode.LIVE_SINGLE_TAP && jewelModeEnabled
+            ) {
                 abortJewelTeleportNotClicked(reason)
             } else if (!retryScheduled) {
                 abortJewelTeleport(reason)
@@ -3239,10 +3413,12 @@ class AutomationController(
         }
     }
 
-    private fun checkWatchdogs(now: Long, a11y: PocAccessibilityService) {
+    private fun checkWatchdogs(now: Long, a11y: PocAccessibilityService): Boolean {
+        var jewelTeleportAborted = false
         if (jewelTapInFlight && gestureStartedAtMs > 0L &&
             (now - gestureStartedAtMs) > MAX_GESTURE_IN_FLIGHT_SAFETY_MS
         ) {
+            val jewelWasActive = jewelTeleportStep != JewelTeleportStep.NONE
             if (jewelTeleportStep == JewelTeleportStep.WAIT_TELEPORT_TAP) {
                 Log.w(
                     TAG,
@@ -3255,11 +3431,14 @@ class AutomationController(
             jewelTapInFlight = false
             gestureInFlight = false
             gestureStartedAtMs = 0L
-            if (jewelTeleportStep == JewelTeleportStep.WAIT_TELEPORT_TAP) {
+            if (jewelTeleportStep == JewelTeleportStep.WAIT_TELEPORT_TAP ||
+                jewelTeleportStep == JewelTeleportStep.WAIT_JEWEL_TAP
+            ) {
                 abortJewelTeleportNotClicked("GESTURE_CALLBACK_TIMEOUT")
             } else {
                 abortJewelTeleport("TAP_TIMEOUT")
             }
+            jewelTeleportAborted = jewelWasActive && jewelTeleportStep == JewelTeleportStep.NONE
         }
         if (gestureInFlight && gestureStartedAtMs > 0L && (now - gestureStartedAtMs) > MAX_GESTURE_IN_FLIGHT_SAFETY_MS) {
             Log.w(TAG, "[AUTO] Timeout defensivo em evaluateTargetCycle; liberando gestureInFlight.")
@@ -3280,6 +3459,7 @@ class AutomationController(
             gestureInFlight = false
             gestureStartedAtMs = 0L
         }
+        return jewelTeleportAborted
     }
 
     // ==================== LÓGICA DA SEQUÊNCIA DE REVIVE ====================
