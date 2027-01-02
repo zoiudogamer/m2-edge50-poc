@@ -342,6 +342,8 @@ class AutomationController(
         private const val POST_HOLD_RELEASE_SETTLE_MS = 280L
 
         private const val WAIT_ARROW_APPEAR_TIMEOUT_MS = 1500L
+        private const val NORMAL_NO_ARROW_RETURN_TIMEOUT_MS = 10_000L
+        private const val NORMAL_NO_ARROW_RETURN_COOLDOWN_MS = 30_000L
         private const val ARROW_GONE_DEBOUNCE_READINGS = 2
         private const val ARROW_FAILS_BEFORE_SWIPE = 3
         private const val MAX_CAMERA_SWIPES_WITHOUT_ARROW = 2
@@ -1080,6 +1082,8 @@ class AutomationController(
     private var targetState: TargetAttackState = TargetAttackState.CLICK_TARGET_BTN
 
     private var waitArrowDeadlineMs: Long = 0L
+    private var normalRedTargetNoArrowStartedAtMs: Long = 0L
+    private var normalNoArrowReturnCooldownUntilMs: Long = 0L
     private var waitArrowGoneStartedAtMs: Long = 0L
     private var lastArrowClickAtMs: Long = 0L
     private var arrowClickGraceUntilMs: Long = 0L
@@ -1215,6 +1219,7 @@ class AutomationController(
     fun setJewelModeEnabled(enabled: Boolean): Boolean {
         if (jewelModeEnabled == enabled) return jewelModeEnabled
         jewelModeEnabled = enabled
+        normalRedTargetNoArrowStartedAtMs = 0L
         // Limpeza explícita ao alternar de modo (entrada no JOIA ou retorno ao NORMAL).
         clearJewelTeleportAbortContainment(if (enabled) "JEWEL_MODE_ENABLED" else "JEWEL_MODE_DISABLED")
         if (!enabled) {
@@ -1256,6 +1261,7 @@ class AutomationController(
     private fun resetTargetStateMachine() {
         targetState = TargetAttackState.CLICK_TARGET_BTN
         waitArrowDeadlineMs = 0L
+        normalRedTargetNoArrowStartedAtMs = 0L
         waitArrowGoneStartedAtMs = 0L
         lastArrowClickAtMs = 0L
         arrowClickGraceUntilMs = 0L
@@ -1828,6 +1834,51 @@ class AutomationController(
                 return evaluateJewelTeleportAbortContainment(currentMode, roi)
             }
             clearJewelTeleportAbortContainment("NORMAL_MODE_GATE")
+        }
+
+        val normalNoArrowReturnEligible =
+            currentMode == AutoMode.LIVE_SINGLE_TAP &&
+                !jewelModeEnabled &&
+                jewelTeleportStep == JewelTeleportStep.NONE &&
+                !jewelTeleportAbortContainmentActive &&
+                reviveStep == ReviveStep.NONE &&
+                postMoveBuffStep == PostMoveBuffStep.NONE
+        if (!normalNoArrowReturnEligible) {
+            normalRedTargetNoArrowStartedAtMs = 0L
+        } else if (roi.greenArrowVisible) {
+            normalRedTargetNoArrowStartedAtMs = 0L
+        } else if (
+            normalRedTargetNoArrowStartedAtMs > 0L &&
+            targetState in setOf(TargetAttackState.CLICK_TARGET_BTN, TargetAttackState.WAIT_ARROW_APPEAR)
+        ) {
+            val elapsedMs = (now - normalRedTargetNoArrowStartedAtMs).coerceAtLeast(0L)
+            if (elapsedMs >= NORMAL_NO_ARROW_RETURN_TIMEOUT_MS &&
+                now >= normalNoArrowReturnCooldownUntilMs
+            ) {
+                normalRedTargetNoArrowStartedAtMs = 0L
+                normalNoArrowReturnCooldownUntilMs = now + NORMAL_NO_ARROW_RETURN_COOLDOWN_MS
+                Log.w(
+                    TAG,
+                    "[AUTO] NORMAL_RED_TARGET_NO_ARROW_TIMEOUT_RETURN_SCROLL elapsedMs=$elapsedMs"
+                )
+                interruptRoamStickImmediate("NORMAL_RED_TARGET_NO_ARROW_TIMEOUT")
+                interruptSwordHoldImmediate("NORMAL_RED_TARGET_NO_ARROW_TIMEOUT")
+                resetTargetStateMachine()
+                startPostMoveBuffSeq(
+                    origin = "NORMAL_RETURN",
+                    now = now,
+                    step = PostMoveBuffStep.NORMAL_RETURN_SCROLL_PREPARING
+                )
+                return runPostMoveMountBuffSeq(
+                    currentMode = currentMode,
+                    a11y = a11y,
+                    roi = roi,
+                    now = now,
+                    screenW = screenW,
+                    screenH = screenH,
+                    overlayBoundsOnScreen = overlayBoundsOnScreen
+                )
+            }
         }
 
         // ==================== PRIORIDADE 2: COMBATE EM AGLOMERADO (HOLD NA ESPADA) ====================
@@ -5049,6 +5100,19 @@ class AutomationController(
 
         targetState = TargetAttackState.WAIT_ARROW_APPEAR
         waitArrowDeadlineMs = now + SHORT_TAP_DURATION_MS + WAIT_ARROW_APPEAR_TIMEOUT_MS
+        if (
+            currentMode == AutoMode.LIVE_SINGLE_TAP &&
+            !jewelModeEnabled &&
+            jewelTeleportStep == JewelTeleportStep.NONE &&
+            !jewelTeleportAbortContainmentActive &&
+            reviveStep == ReviveStep.NONE &&
+            postMoveBuffStep == PostMoveBuffStep.NONE &&
+            !roi.greenArrowVisible &&
+            now >= normalNoArrowReturnCooldownUntilMs &&
+            normalRedTargetNoArrowStartedAtMs == 0L
+        ) {
+            normalRedTargetNoArrowStartedAtMs = now
+        }
         tapCount += 1
         lastTapSummary = "#$tapCount ALVO(${targetBtnX.toInt()},${targetBtnY.toInt()})"
 
