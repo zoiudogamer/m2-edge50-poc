@@ -180,6 +180,8 @@ class AutomationController(
         private const val JEWEL_TELEPORT_RETRY_DELAY_MS = 250L
         private const val JEWEL_RESUME_WAIT_MS = 5_000L
         private const val JEWEL_RESUME_VERIFY_TIMEOUT_MS = 5_000L
+        private const val JEWEL_TP_ABORT_CONTAINMENT_TIMEOUT_MS = 15_000L
+        private const val JEWEL_TP_BUTTON_CONFIRM_READINGS = 2
         private var lastTeleportButtonDiagnosticAtMs = 0L
         private const val FULL_MAP_CLOSE_X_FRAC = 0.978f
         private const val FULL_MAP_CLOSE_Y_FRAC = 0.068f
@@ -342,7 +344,7 @@ class AutomationController(
         private const val WAIT_ARROW_APPEAR_TIMEOUT_MS = 1500L
         private const val ARROW_GONE_DEBOUNCE_READINGS = 2
         private const val ARROW_FAILS_BEFORE_SWIPE = 3
-private const val MAX_CAMERA_SWIPES_WITHOUT_ARROW = 2
+        private const val MAX_CAMERA_SWIPES_WITHOUT_ARROW = 2
 
         private const val REVIVE_DETECT_DEBOUNCE_READINGS = 2
         private const val REVIVE_PRE_TAP_WAIT_MS = 5_000L
@@ -893,6 +895,12 @@ private const val MAX_CAMERA_SWIPES_WITHOUT_ARROW = 2
             var bestRight = 0
             var bestTop = 0
             var bestBottom = 0
+            var rejectedArea = 0
+            var rejectedWidthFrac = 0f
+            var rejectedHeightFrac = 0f
+            var rejectedAspect = 0f
+            var rejectedFill = 0f
+            var rejectedMinPixels = 0
 
             for (start in green.indices) {
                 if (!green[start] || visited[start]) continue
@@ -943,18 +951,25 @@ private const val MAX_CAMERA_SWIPES_WITHOUT_ARROW = 2
                 val aspectRatio = componentWidthPx.toFloat() / componentHeightPx.coerceAtLeast(1)
                 val boundingArea = componentW * componentH
                 val minComponentPixels = (green.size * 0.015f).toInt().coerceAtLeast(30)
-                if (widthFrac in 0.08f..0.23f &&
+                val fill = area.toFloat() / boundingArea
+                val componentAccepted = widthFrac in 0.08f..0.23f &&
                     heightFrac in 0.018f..0.11f &&
                     aspectRatio in 1.8f..8.0f &&
                     area >= minComponentPixels &&
-                    area.toFloat() / boundingArea >= 0.12f &&
-                    area > bestArea
-                ) {
+                    fill >= 0.12f
+                if (componentAccepted && area > bestArea) {
                     bestArea = area
                     bestLeft = left
                     bestRight = right
                     bestTop = top
                     bestBottom = bottom
+                } else if (!componentAccepted && area > rejectedArea) {
+                    rejectedArea = area
+                    rejectedWidthFrac = widthFrac
+                    rejectedHeightFrac = heightFrac
+                    rejectedAspect = aspectRatio
+                    rejectedFill = fill
+                    rejectedMinPixels = minComponentPixels
                 }
             }
 
@@ -972,7 +987,10 @@ private const val MAX_CAMERA_SWIPES_WITHOUT_ARROW = 2
                     TAG,
                     "[AUTO] JEWEL_TP_GREEN_RATIO box=0.74..0.94,0.83..0.92 " +
                         "ratio=$greenRatio samples=$greenSamples/$sampledPixels " +
-                        "detected=${detected != null} center=${detected ?: "none"}"
+                        "detected=${detected != null} center=${detected ?: "none"} " +
+                        "img=${imgW}x$imgH bestArea=$bestArea " +
+                        "rejected=(area=$rejectedArea w=$rejectedWidthFrac h=$rejectedHeightFrac " +
+                        "aspect=$rejectedAspect fill=$rejectedFill minPx=$rejectedMinPixels)"
                 )
             }
             return detected
@@ -1126,6 +1144,12 @@ private const val MAX_CAMERA_SWIPES_WITHOUT_ARROW = 2
     private var jewelTeleportAbortCandidateSignature: IntArray = intArrayOf()
     private var jewelTeleportAbortConfirmStreak: Int = 0
     private var jewelTeleportAbortLastFrameReadAtMs: Long = 0L
+    private var jewelTeleportAbortStartedAtMs: Long = 0L
+    private var jewelTeleportButtonStreak: Int = 0
+    private var jewelTeleportButtonNewFrames: Int = 0
+    private var jewelTeleportLastChangedCells: Int = -1
+    private var jewelTapDispatchedAtMs: Long = 0L
+    private var jewelWaitGestureLogAtMs: Long = 0L
 
     init {
         Log.i(TAG, "[AUTO] MODE=NORMAL")
@@ -1267,6 +1291,11 @@ private const val MAX_CAMERA_SWIPES_WITHOUT_ARROW = 2
         jewelTeleportRetryAtMs = 0L
         jewelTeleportActiveTapX = 0f
         jewelTeleportActiveTapY = 0f
+        jewelTeleportButtonStreak = 0
+        jewelTeleportButtonNewFrames = 0
+        jewelTeleportLastChangedCells = -1
+        jewelTapDispatchedAtMs = 0L
+        jewelWaitGestureLogAtMs = 0L
     }
 
     private fun resetPostMoveBuffState() {
@@ -1382,6 +1411,7 @@ private const val MAX_CAMERA_SWIPES_WITHOUT_ARROW = 2
         jewelTeleportAbortCandidateSignature = intArrayOf()
         jewelTeleportAbortConfirmStreak = 0
         jewelTeleportAbortLastFrameReadAtMs = jewelLastFrameReadAtMs
+        jewelTeleportAbortStartedAtMs = SystemClock.elapsedRealtime()
         Log.w(
             TAG,
             "[AUTO] JEWEL_TP_ABORT_CONTAINMENT active=true reason=$reason " +
@@ -1398,6 +1428,7 @@ private const val MAX_CAMERA_SWIPES_WITHOUT_ARROW = 2
         jewelTeleportAbortCandidateSignature = intArrayOf()
         jewelTeleportAbortConfirmStreak = 0
         jewelTeleportAbortLastFrameReadAtMs = 0L
+        jewelTeleportAbortStartedAtMs = 0L
     }
 
     private fun interruptRoamStickImmediate(reason: String) {
@@ -2192,6 +2223,11 @@ private const val MAX_CAMERA_SWIPES_WITHOUT_ARROW = 2
         jewelTeleportRetryAtMs = 0L
         jewelTeleportActiveTapX = 0f
         jewelTeleportActiveTapY = 0f
+        jewelTeleportButtonStreak = 0
+        jewelTeleportButtonNewFrames = 0
+        jewelTeleportLastChangedCells = -1
+        jewelTapDispatchedAtMs = 0L
+        jewelWaitGestureLogAtMs = 0L
         interruptRoamStickImmediate("MODO_JOIA_TELEPORT")
         interruptSwordHoldImmediate("MODO_JOIA_TELEPORT")
         resetTargetStateMachine()
@@ -2241,6 +2277,29 @@ private const val MAX_CAMERA_SWIPES_WITHOUT_ARROW = 2
             abortJewelTeleportNotClicked("GESTURE_CALLBACK_TIMEOUT")
             return decision("JEWEL_ABORT_GESTURE_CALLBACK_TIMEOUT")
         }
+        if ((jewelTeleportStep == JewelTeleportStep.WAIT_RING_TAP ||
+                jewelTeleportStep == JewelTeleportStep.WAIT_JEWEL_TAP) &&
+            jewelTapInFlight && jewelTapDispatchedAtMs > 0L &&
+            now - jewelTapDispatchedAtMs >= MAX_GESTURE_IN_FLIGHT_SAFETY_MS
+        ) {
+            val stuckStep = jewelTeleportStep
+            Log.w(
+                TAG,
+                "[AUTO] JEWEL_TAP_CALLBACK result=TIMEOUT step=${stuckStep.name} " +
+                    "dispatchAgeMs=${now - jewelTapDispatchedAtMs} gestureInFlight=$gestureInFlight " +
+                    "gestureStartedAtMs=$gestureStartedAtMs"
+            )
+            jewelTapInFlight = false
+            gestureInFlight = false
+            gestureStartedAtMs = 0L
+            jewelTapDispatchedAtMs = 0L
+            if (stuckStep == JewelTeleportStep.WAIT_JEWEL_TAP) {
+                abortJewelTeleportNotClicked("JEWEL_SELECT_CALLBACK_TIMEOUT")
+            } else {
+                abortJewelTeleport("RING_TAP_CALLBACK_TIMEOUT")
+            }
+            return decision("JEWEL_ABORT_${stuckStep.name}_CALLBACK_TIMEOUT")
+        }
         if (jewelTeleportStep == JewelTeleportStep.WAIT_TELEPORT_CONFIRM &&
             now >= jewelStepDeadlineMs
         ) {
@@ -2285,6 +2344,13 @@ private const val MAX_CAMERA_SWIPES_WITHOUT_ARROW = 2
                 else -> "TELEPORT_NOT_CLICKED_BUTTON_TIMEOUT"
             }
             if (jewelTeleportStep == JewelTeleportStep.WAIT_TELEPORT_BUTTON) {
+                Log.w(
+                    TAG,
+                    "[AUTO] JEWEL_TP_BUTTON_TIMEOUT lastChangedCells=$jewelTeleportLastChangedCells " +
+                        "newFrames=$jewelTeleportButtonNewFrames selStreak=$jewelTeleportSelectionStreak " +
+                        "btnStreak=$jewelTeleportButtonStreak btnEnabled=${roi.teleportButtonEnabled} " +
+                        "btn=(${roi.teleportButtonXFrac},${roi.teleportButtonYFrac}) blackFrame=${roi.isBlackFrame}"
+                )
                 abortJewelTeleportNotClicked(reason)
             } else {
                 abortJewelTeleport(reason)
@@ -2332,6 +2398,16 @@ private const val MAX_CAMERA_SWIPES_WITHOUT_ARROW = 2
             JewelTeleportStep.WAIT_JEWEL_TAP,
             JewelTeleportStep.WAIT_TELEPORT_TAP -> {
                 if (jewelTapInFlight) {
+                    if (now - jewelWaitGestureLogAtMs >= 1_000L) {
+                        jewelWaitGestureLogAtMs = now
+                        Log.i(
+                            TAG,
+                            "[AUTO] JEWEL_WAIT_GESTURE step=${jewelTeleportStep.name} " +
+                                "jewelTapInFlight=$jewelTapInFlight gestureInFlight=$gestureInFlight " +
+                                "gestureStartedAtMs=$gestureStartedAtMs " +
+                                "dispatchAgeMs=${if (jewelTapDispatchedAtMs > 0L) now - jewelTapDispatchedAtMs else -1L}"
+                        )
+                    }
                     decision("JEWEL_WAIT_GESTURE")
                 } else {
                     if (jewelTeleportStep == JewelTeleportStep.WAIT_JEWEL_TAP) {
@@ -2395,8 +2471,38 @@ private const val MAX_CAMERA_SWIPES_WITHOUT_ARROW = 2
                         jewelTeleportSelectionStreak = 0
                         jewelUiCandidateSignature = intArrayOf()
                     }
-                    if (jewelTeleportSelectionStreak >= JEWEL_UI_CHANGE_CONFIRM_READINGS) {
+                    val buttonPresent = isTeleportButtonPresent(roi)
+                    if (isNewJewelFrame) {
+                        jewelTeleportButtonNewFrames++
+                        jewelTeleportButtonStreak = if (buttonPresent) jewelTeleportButtonStreak + 1 else 0
+                        jewelTeleportLastChangedCells =
+                            if (jewelUiBaseline.isNotEmpty() && roi.jewelUiSignature.size == jewelUiBaseline.size) {
+                                countJewelUiChangedCells(jewelUiBaseline, roi.jewelUiSignature)
+                            } else {
+                                -1
+                            }
+                        Log.i(
+                            TAG,
+                            "[AUTO] JEWEL_TP_WAIT_BUTTON changedCells=$jewelTeleportLastChangedCells " +
+                                "selStreak=$jewelTeleportSelectionStreak btnStreak=$jewelTeleportButtonStreak " +
+                                "isNewFrame=$isNewJewelFrame btn=${roi.teleportButtonEnabled}@" +
+                                "(${roi.teleportButtonXFrac},${roi.teleportButtonYFrac}) btnInArea=$buttonPresent " +
+                                "frames=$jewelTeleportButtonNewFrames " +
+                                "deadlineRemMs=${(jewelStepDeadlineMs - now).coerceAtLeast(0L)}"
+                        )
+                    }
+                    val releasedBySelection =
+                        jewelTeleportSelectionStreak >= JEWEL_UI_CHANGE_CONFIRM_READINGS
+                    val releasedByButton =
+                        jewelTeleportButtonStreak >= JEWEL_TP_BUTTON_CONFIRM_READINGS
+                    if (releasedBySelection || releasedByButton) {
                         if (jewelTeleportTapCandidates.isEmpty()) {
+                            Log.i(
+                                TAG,
+                                "[AUTO] JEWEL_TP_RELEASE bySelection=$releasedBySelection " +
+                                    "byButton=$releasedByButton changedCells=$jewelTeleportLastChangedCells " +
+                                    "btnStreak=$jewelTeleportButtonStreak"
+                            )
                             val detectedButtonIsInExpectedArea =
                                 roi.teleportButtonXFrac in 0.73f..0.96f &&
                                     roi.teleportButtonYFrac in 0.82f..0.93f
@@ -2603,6 +2709,21 @@ private const val MAX_CAMERA_SWIPES_WITHOUT_ARROW = 2
             )
         }
 
+        val containmentNow = SystemClock.elapsedRealtime()
+        if (jewelTeleportAbortStartedAtMs > 0L &&
+            containmentNow - jewelTeleportAbortStartedAtMs >= JEWEL_TP_ABORT_CONTAINMENT_TIMEOUT_MS
+        ) {
+            Log.w(
+                TAG,
+                "[AUTO] JEWEL_TP_ABORT_CONTAINMENT_TIMEOUT " +
+                    "elapsedMs=${containmentNow - jewelTeleportAbortStartedAtMs} " +
+                    "buttonPresent=${isTeleportButtonPresent(roi)} streak=$jewelTeleportAbortConfirmStreak " +
+                    "blackFrame=${roi.isBlackFrame} next=RESUME_CYCLE"
+            )
+            clearJewelTeleportAbortContainment("TIMEOUT")
+            return decision("JEWEL_ABORT_CONTAINMENT_TIMEOUT")
+        }
+
         if (roi.isBlackFrame || roi.frameReadAtMs <= 0L ||
             roi.frameReadAtMs == jewelTeleportAbortLastFrameReadAtMs
         ) {
@@ -2694,7 +2815,9 @@ private const val MAX_CAMERA_SWIPES_WITHOUT_ARROW = 2
                     TAG,
                     "[AUTO] JEWEL_TP_CANDIDATE_BLOCKED " +
                         "attempt=${jewelTeleportTapAttemptIndex + 1}/${jewelTeleportTapCandidates.size} " +
-                        "candidateFrac=(${candidate.first},${candidate.second}) x=BLOCKED y=BLOCKED"
+                        "candidateFrac=(${candidate.first},${candidate.second}) x=BLOCKED y=BLOCKED " +
+                        "reason=HUD_OVER overlay=${overlayBoundsOnScreen.toShortString()} " +
+                        "pad=$TAP_OVERLAY_PADDING_PX screen=${screenW}x$screenH"
                 )
                 jewelTeleportTapAttemptIndex++
                 continue
@@ -2792,6 +2915,7 @@ private const val MAX_CAMERA_SWIPES_WITHOUT_ARROW = 2
         jewelTapInFlight = true
         gestureInFlight = true
         gestureStartedAtMs = now
+        jewelTapDispatchedAtMs = now
         if (teleportAttemptIndex != null) {
             jewelTeleportActiveTapX = x
             jewelTeleportActiveTapY = y
@@ -2822,6 +2946,7 @@ private const val MAX_CAMERA_SWIPES_WITHOUT_ARROW = 2
         }
         if (!accepted) {
             jewelTapInFlight = false
+            jewelTapDispatchedAtMs = 0L
             gestureInFlight = false
             gestureStartedAtMs = 0L
             val retryScheduled = step == JewelTeleportStep.WAIT_TELEPORT_TAP &&
@@ -2876,6 +3001,7 @@ private const val MAX_CAMERA_SWIPES_WITHOUT_ARROW = 2
     ) {
         val finishedAt = SystemClock.elapsedRealtime()
         jewelTapInFlight = false
+        jewelTapDispatchedAtMs = 0L
         gestureInFlight = false
         gestureStartedAtMs = 0L
         if (teleportAttemptIndex != null) {
@@ -2922,6 +3048,9 @@ private const val MAX_CAMERA_SWIPES_WITHOUT_ARROW = 2
                 jewelStepDeadlineMs = finishedAt + JEWEL_TELEPORT_TIMEOUT_MS
                 jewelTeleportSelectionStreak = 0
                 jewelUiCandidateSignature = intArrayOf()
+                jewelTeleportButtonStreak = 0
+                jewelTeleportButtonNewFrames = 0
+                jewelTeleportLastChangedCells = -1
             }
             JewelTeleportStep.WAIT_TELEPORT_TAP -> {
                 jewelTeleportStep = JewelTeleportStep.WAIT_TELEPORT_CONFIRM
